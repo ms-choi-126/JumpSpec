@@ -60,7 +60,7 @@ Against each baseline on Qwen3-8B and one H200. All trained drafters use the sam
 | EAGLE-3 | 3.25× | 2.80× | 1.94× | 2.63× | 2.66× | 5.27 |
 
 Sampling, larger batches and longer contexts are on the [project page](https://ms-choi-126.github.io/JumpSpec/#results).
-Measured results of the released Qwen3.8-27B drafter will be added here.
+The Qwen3.8-27B table will be added here with the release.
 
 ## Drafters
 

@@ -331,7 +331,7 @@ index 00000000..9d0a84f3
 +    )
 diff --git a/python/sglang/srt/speculative/jumpspec_config.py b/python/sglang/srt/speculative/jumpspec_config.py
 new file mode 100644
-index 00000000..a4e6b829
+index 00000000..37f8a86c
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_config.py
 @@ -0,0 +1,130 @@
@@ -450,7 +450,7 @@ index 00000000..a4e6b829
 +        )
 +        != (1.0, 1.0),
 +        "a quantized target": model_config.quantization is not None,
-+        f"--dtype {cfg.dtype} (only bfloat16)": model_config.dtype != torch.bfloat16,
++        f"{model_config.dtype} (only bfloat16)": model_config.dtype != torch.bfloat16,
 +        "tensor or pipeline parallelism": (cfg.tp_size, cfg.pp_size) != (1, 1),
 +        "--attn-cp-size > 1": cfg.attn_cp_size != 1,
 +        "--enable-multi-layer-eagle": cfg.enable_multi_layer_eagle,

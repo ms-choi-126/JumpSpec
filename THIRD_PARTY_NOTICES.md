@@ -32,8 +32,8 @@ SOFTWARE.
 
 ## Gated DeltaNet kernels
 
-`src/jumpspec/model/fla/` contains modified code from flash-linear-attention, SGLang and batch_invariant_ops. The licenses
-and the list of changes are in [NOTICE](src/jumpspec/model/fla/NOTICE).
+`src/jumpspec/model/fla/` contains modified code from flash-linear-attention and SGLang. The licenses and
+the list of changes are in [NOTICE](src/jumpspec/model/fla/NOTICE).
 
 ## SGLang
 

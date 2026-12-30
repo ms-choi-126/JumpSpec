@@ -13,7 +13,7 @@ after it; the context is positions <= ``end``. Its final residual (before the fi
 
 GDN mode of the MASK rows (``gdn_mode``): ``"scan"`` continues the true recurrence from the state after ``end``
 through the block's rows (what a target-verify kernel computes for these rows; nothing is committed), ``"split"``
-reads that state frozen plus the block's own writes from a zero memory . Training and inference
+reads that state frozen plus the block's own writes from a zero memory. Training and inference
 must use the same mode; the config records it.
 
 Init order (deterministic, device independent: every draw happens on the CPU, then moves): ``torch.manual_seed(seed)``;

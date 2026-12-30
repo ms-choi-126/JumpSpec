@@ -3,7 +3,10 @@
 
 Responses of an earlier generation run with the same weights and the same recipe (the "pool") are reused as they are.
 Prompts that are not in the pool are generated here and written in the same row and ledger format, so
-``prepare_data.py --extra-gen`` reads both. Without a pool, skip step 1 and generate every prompt.
+``prepare_data.py --extra-gen`` reads both. Without a pool, skip step 1 and leave out ``--pool-index``.
+
+A prompt row is one JSON line: ``{"id": "a-1", "category": "math", "conversations": [{"role": "user", "content":
+"..."}]}``. ``category`` is chat, stem, math or code, and prepare_data.py needs it.
 
     # 1. the pool's prompt index (once; CPU)
     python -m jumpspec.train.gen_corpus pool-index --pool POOL/pool.jsonl --out pool_index.json.gz
@@ -125,7 +128,7 @@ def request_messages(row: dict) -> list[dict[str, str]]:
 
 
 def read_id_list(path: str) -> set[str]:
-    """Ids from a plain list (one per line) or a TSV with a ``source_id`` column (template_check.py --out-list)."""
+    """Ids from a plain list (one per line) or a TSV with a ``source_id`` column."""
     lines = [ln.rstrip("\n") for ln in open(path, encoding="utf-8") if ln.strip()]
     if lines and "\t" in lines[0] and "source_id" in lines[0].split("\t"):
         col = lines[0].split("\t").index("source_id")
@@ -137,8 +140,7 @@ def plan(prompt_files: Sequence[str], index: dict, out_dir: str, shards: int,
          only_ids: set[str] | None = None) -> dict[str, Any]:
     """New prompt rows (``{"id", "conversations": [... user]}``) minus the pool (by prompt hash or by id), each given
     the generator's empty assistant placeholder, split round-robin (row i -> in-{i % shards}.jsonl). ``only_ids``:
-    keep only rows with these ids and do not skip pool prompts (regenerating listed pool rows, e.g. the prompt-side
-    differences template_check.py lists)."""
+    keep only rows with these ids and do not skip pool prompts (regenerating listed pool rows)."""
     have_h, have_id = (set(), set()) if only_ids is not None else (set(index["prompt_sha256"]),
                                                                      set(index["source_ids"]))
     out = Path(out_dir)
@@ -479,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--out", required=True, help="index file (.json.gz)")
     b = sub.add_parser("plan", help="new prompts minus the pool, split into generator inputs (CPU)")
     b.add_argument("--prompts", nargs="+", required=True)
-    b.add_argument("--pool-index", required=True)
+    b.add_argument("--pool-index", default="", help="skip the prompts of this pool (default: no pool)")
     b.add_argument("--out-dir", required=True)
     b.add_argument("--shards", type=int, default=4)
     b.add_argument("--only-ids", default="", help="keep only these ids (a list or a TSV with source_id) and do not "
@@ -492,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--verify-weights", action="store_true", help="hash all 18 weight shards against the pool's")
     c.add_argument("--template-changed", action="store_true",
                    help="regeneration of pool rows whose prompt renders differently under the target's template "
-                        "(template_check.py list): count reference-renderer mismatches instead of refusing")
+                        "(--only-ids of plan): count reference-renderer mismatches instead of refusing")
     d = sub.add_parser("precheck", help="the prompt template / length check of `generate`, on the CPU")
     d.add_argument("--input", nargs="+", required=True)
     d.add_argument("--model", required=True, help="the target snapshot (only its tokenizer files are read)")
@@ -516,8 +518,10 @@ def main(argv: list[str] | None = None) -> int:
                          | {"prompts": len(idx["prompt_sha256"])}))
         return 0
     if args.cmd == "plan":
-        with _open(args.pool_index) as fh:
-            idx = json.load(fh)
+        idx = {"pool": None, "pool_sha256": None, "prompt_sha256": [], "source_ids": []}
+        if args.pool_index:
+            with _open(args.pool_index) as fh:
+                idx = json.load(fh)
         rec = plan(args.prompts, idx, args.out_dir, args.shards,
                    read_id_list(args.only_ids) if args.only_ids else None)
         print(json.dumps(rec["counts"]))

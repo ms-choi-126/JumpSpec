@@ -15,11 +15,7 @@ flash-linear-attention (fla). Every original header is kept.
    this directory, verbatim as shipped in the wheel (sglang-0.5.18.dist-info/licenses/LICENSE,
    sha256 1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747).
    Files: all of the above as modified by sglang, plus fused_sigmoid_gating_recurrent.py (sglang's own
-   code) and batch_invariant_ops.py.
-
-3. batch_invariant_ops.py is, per its header, adapted by sglang from
-   https://github.com/thinking-machines-lab/batch_invariant_ops ; that project's own license applies
-   to the parts it wrote (see its repository).
+   code).
 
 Modifications here (summary; the exact list is in each header): relative imports instead of
 sglang imports; device facts read through torch.cuda; the triton ceil helper written out as integer
@@ -39,7 +35,6 @@ sha256 of the original files (site-packages/sglang/..., sglang 0.5.18):
   kernels/ops/attention/fla/chunk.py                           8edab1f6fc35b86300a91dc6afd61c2456bd7a4ed3986564456977fdb098f2b2
   kernels/ops/attention/fla/utils.py                           72afecb7e66a2f3bed4058901859dbab6aec233ecf7ddc595a9d21e123ead20f
   kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py  b6c85121c6b2c04a14691db04e808ed173da772c8d9b3f6a12d6ce5b01987472
-  srt/batch_invariant_ops/batch_invariant_ops.py               9a9fdb89d84f8c392ae9a46f46c0a846b332e78f4ae77c24f240f8db55e6a6e4
 
 The sha256 of the vendored copies is computed at import time by jumpspec.model.gdn_triton.kernel_versions()
 and written into every bench result.

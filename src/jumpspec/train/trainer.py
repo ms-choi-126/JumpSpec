@@ -44,6 +44,7 @@ from __future__ import annotations
 # worker in its own session, so only PR_SET_PDEATHSIG takes it down when the agent (torchrun) dies, and a worker
 # whose agent is already gone must not start at all.
 import ctypes
+import fcntl
 import os
 import signal
 import sys
@@ -858,7 +859,9 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                 Path(src), cfg, masters, opt, data_rng, device, continuing=not resume, corpus_sha256=corpus_sha)
         elif lead:
             if prior_run:
-                raise FileExistsError(f"{out} already holds a run; pass --resume or a new --out")
+                if any(out.glob("*ckpt-*[0-9]")):
+                    raise FileExistsError(f"{out} already holds a run; pass --resume or a new --out")
+                log.write({"event": "restart", "step": 0, "reason": "the earlier start saved no checkpoint"})
             (out / "manifest.json").write_text(json.dumps({
                 "config": cfg, "argv": sys.argv, "world_size": world, "layout": layout, "torch": torch.__version__,
                 "device": str(device),
@@ -1040,7 +1043,7 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                         if not saved and cfg["save_checkpoints"]:
                             save_checkpoint(out, step, model, masters, opt, data_rng, cfg, device, drv_state,
                                             drv_state_hc if cfg["hc_forks"] else None, corpus_sha, run_rec, layout)
-                        try:                 # withdrawn (stop.sh --cancel) after it was read: still a stop request
+                        try:                 # removed after it was read: still a stop request
                             Path(stop_file).rename(Path(f"{stop_file}.done-{step:08d}"))
                         except FileNotFoundError:
                             pass
@@ -1149,6 +1152,20 @@ def peak_probe(model, masters, shards, cfg, sc, drv_state, drv_state_hc, device,
     return rec
 
 
+
+def lock_run(out: Path):
+    """Refuses a second trainer on the same output directory. The lock ends with the process."""
+    out.mkdir(parents=True, exist_ok=True)
+    handle = open(out / ".lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise FileExistsError(f"another trainer is running on {out}") from None
+    except OSError as e:                # a file system without locks
+        print(f"WARNING: {out} cannot be locked ({e}): do not start a second run on it", file=sys.stderr)
+    return handle
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="JumpSpec trainer on the hybrid target")
     ap.add_argument("--config", required=True)
@@ -1163,8 +1180,8 @@ def main(argv=None) -> int:
         raise SystemExit("--resume, --resume-from and --continue-from are exclusive")
     try:
         cfg = json.loads(Path(a.config).read_text())
-        if not cfg.get("smoke"):                    # a smoke config names its own chunks
-            cfg.update(FAST.from_env(os.environ.get(FAST.ENV)))
+        cfg.update(FAST.from_env(os.environ.get(FAST.ENV)))
+        lock = lock_run(Path(a.out)) if os.environ.get("RANK", "0") == "0" else None    # noqa: F841 (held until exit)
         train(cfg, Path(a.out), resume=a.resume, continue_from=Path(a.continue_from) if a.continue_from else None,
               stop_after=a.stop_after, stop_file=Path(a.stop_file) if a.stop_file else None,
               resume_from=Path(a.resume_from) if a.resume_from else None)

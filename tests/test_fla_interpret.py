@@ -4,8 +4,8 @@ reference of :mod:`jumpspec.model.gdn`.
 Each case runs in a child process with ``TRITON_INTERPRET=1`` set before triton is imported (so the rest of the
 suite is unaffected). Covered: fla's chunked forward (``context_scan``: reads, the 64-row boundary states, the final
 state) and sglang's target-verify kernel (``verify_scan`` with precomputed gates, ``verify_scan_raw`` with the
-in-kernel l2norm and gating), and a tiny HybridLM's context pass with the backend. Shapes are small and float32. A case the interpreter cannot run prints ``SKIP`` with
-the reason and passes (the GPU smoke plan covers the compiled kernels).
+in-kernel l2norm and gating), and a tiny HybridLM's context pass with the backend. Shapes are small and float32. A case the interpreter cannot run is skipped with
+the reason.
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 HERE = Path(__file__).resolve().parent
 TIMEOUT = 600
@@ -118,7 +120,8 @@ def _run(case: str) -> None:
         raise AssertionError(f"child {case} failed:\n{out[-4000:]}")
     last = [ln for ln in r.stdout.splitlines() if ln.startswith(("OK ", "SKIP "))]
     assert last, f"child {case} printed no verdict:\n{out[-2000:]}"
-    print("   ", last[-1])
+    if last[-1].startswith("SKIP "):
+        pytest.skip(last[-1])
 
 
 def test_chunked_forward_matches_reference():

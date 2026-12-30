@@ -39,8 +39,8 @@ be reviewed before the release. No license is granted.
    This notice does not apply to third-party material, which stays under its
    own license:
 
-   - src/jumpspec/model/fla/ contains modified code from flash-linear-attention,
-     SGLang and batch_invariant_ops. See src/jumpspec/model/fla/NOTICE and
+   - src/jumpspec/model/fla/ contains modified code from flash-linear-attention
+     and SGLang. See src/jumpspec/model/fla/NOTICE and
      src/jumpspec/model/fla/LICENSE-APACHE-2.0.
    - src/jumpspec/model/rlc.py adapts the refinement head of DSpine from SpecForge,
      which is licensed under the MIT License. See THIRD_PARTY_NOTICES.md.

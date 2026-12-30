@@ -24,8 +24,7 @@ RECIPE = Path(__file__).resolve().parent / "configs" / "qwen3.8-27b.json"
 
 
 def stale_configs(out: Path, corpus_sha: str | None) -> list[str]:
-    """Config files in ``out``  whose
-    corpus_manifest_sha256 is not ``corpus_sha``."""
+    """Config files in ``out`` whose corpus_manifest_sha256 is not ``corpus_sha``."""
     bad = []
     for p in sorted(out.glob("*.json")):
         try:

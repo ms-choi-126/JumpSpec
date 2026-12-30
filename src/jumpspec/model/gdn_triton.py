@@ -47,7 +47,6 @@ ORIGINAL_SHA256 = {
     "kernels/ops/attention/fla/utils.py": "72afecb7e66a2f3bed4058901859dbab6aec233ecf7ddc595a9d21e123ead20f",
     "kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py":
         "b6c85121c6b2c04a14691db04e808ed173da772c8d9b3f6a12d6ce5b01987472",
-    "srt/batch_invariant_ops/batch_invariant_ops.py": "9a9fdb89d84f8c392ae9a46f46c0a846b332e78f4ae77c24f240f8db55e6a6e4",
 }
 
 

@@ -193,6 +193,26 @@ def test_unknown_category_refused(tmp_path):
         raise AssertionError("an unknown category must refuse")
 
 
+def test_own_prompts_from_plan_to_split(tmp_path):
+    """Prompts with their own ids and categories: no pool, no Nemotron, no CodeAlpaca."""
+    cats = ("chat", "stem", "math", "code")
+    _write(tmp_path / "prompts.jsonl", [{"id": f"mine-{i}", "category": cats[i % 4],
+                                         "conversations": [{"role": "user", "content": f"question {i}"}]}
+                                        for i in range(8)])
+    assert GC.main(["plan", "--prompts", str(tmp_path / "prompts.jsonl"), "--out-dir", str(tmp_path / "gen"),
+                    "--shards", "1"]) == 0
+    out = tmp_path / "out-0.jsonl"
+    args = argparse.Namespace(input=str(tmp_path / "gen" / "in-0.jsonl"), output=str(out), model="mock", resume=False,
+                              verify_weights=False)
+    assert GC.generate(args, engine=_MockEngine()) == 0
+    sources, fail = PD.extra_sources([str(out)])
+    cat_of, _ = PD.load_categories("", "")
+    assert not fail and cat_of == {}
+    man = PD.build(PD.BuildConfig(out=str(tmp_path / "data"), sources=sources, cat_of=cat_of, heldout_rows=0), TOK)
+    assert man["categories"]["kept"] == dict.fromkeys(sorted(cats), 2)
+    assert man["splits"]["train"]["subsources"] == {"own": 8}
+
+
 def test_tokenizer_revision_pin(tmp_path):
     for f in PD.TOKENIZER_SHA256:
         (tmp_path / f).write_text("not the real file")

@@ -128,7 +128,7 @@ def check_ids(vocab: int, n: int = CHECK_ROWS) -> np.ndarray:
 
 
 def r_lc_seed(run_seed: int) -> int:
-    """R_LC's seed for a run seed ."""
+    """R_LC's seed for a run seed."""
     return int(np.random.default_rng([R_LC_TAG, int(run_seed)]).integers(0, 2 ** 62))
 
 
@@ -150,8 +150,7 @@ def _linear(fan_in: int, fan_out: int, dtype, device) -> nn.Linear:
 class TransferModule(nn.Module):
     """Refine-only transfer module: the readout and write of the refinement layer, the message, receiver gate,
     predecessor gate and bias, and the fixed token codes (a non-persistent buffer: checkpoints keep the basis).
-    Parameter names: (``readouts.<L>``, ``writes.<L>``, ``message``, ``receiver_gate``,
-    ``predecessor_gate``, ``bias``)."""
+    Parameter names: ``readouts.<L>``, ``writes.<L>``, ``message``, ``receiver_gate``, ``predecessor_gate``, ``bias``."""
 
     def __init__(self, hidden: int, vocab: int, rank: int, message: int, *, refine_layer: int, refine_topk: int,
                  dtype=torch.float32, device=None) -> None:

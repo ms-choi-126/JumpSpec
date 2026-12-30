@@ -7,6 +7,8 @@
         --extra-gen GEN/out-0.jsonl GEN/out-1.jsonl ... \
         --nemotron-dir NEMOTRON_V2/data --codealpaca codealpaca-20k_train.jsonl [--heldout-ids heldout_ref.txt]
 
+With your own prompts, ``--out``, ``--snapshot`` and ``--extra-gen`` are enough: each row carries its ``category``.
+
 The tokenizer is pinned to the target's revision. Rows that are too long are dropped, never cut.
 
 Rules:
@@ -35,7 +37,8 @@ Rules:
   ``--heldout-ids`` that survive here. Seed 20260923. Train rows (optionally a uniform sample of
   ``--train-rows``) and heldout rows are each permuted by ``np.random.default_rng(seed)``.
 * categories: Nemotron-Post-Training-Dataset-v2 uuid sets (chat, stem, math, code, first match in that order),
-  then CodeAlpaca-20k ids; ids of ``--extra-gen`` rows by prefix (``EXTRA_PREFIXES``). A row joining no category
+  then CodeAlpaca-20k ids; ids of ``--extra-gen`` rows by prefix (``EXTRA_PREFIXES``); then the row's own
+  ``category`` field (chat, stem, math or code). A row joining no category
   makes the build refuse (unless ``--allow-category-mismatch``).
 
 Tokenizer pin: the files of ``--snapshot`` must hash to Qwen/Qwen3.8-27B @ 37561816 (``TOKENIZER_SHA256``);
@@ -114,6 +117,7 @@ MAX_PROMPT = 2048          # rows whose prompt alone is longer are dropped
 SEED = 20260923
 HELDOUT_ROWS = 2000
 CATEGORIES = ("chat", "stem", "math", "code", "codealpaca", "unknown")
+OWN_CATEGORIES = CATEGORIES[:4]       # what a row's own ``category`` field may say
 CATEGORY_CODE = {c: i for i, c in enumerate(CATEGORIES)}
 # --extra-gen ids: (prefix, category, sub-source), first match wins
 EXTRA_PREFIXES = (("extra-math-", "math", "extra-math"), ("extra-code-", "code", "extra-code"),
@@ -485,33 +489,36 @@ def chunk_ranges(sources: Sequence[Source], limit_bytes: int | None = None) -> l
 
 # ----------------------------------------------------------------------------- categories
 
-def category_of(sid: str, cat_of: dict[str, str], prefixes=EXTRA_PREFIXES) -> str:
+def category_of(sid: str, cat_of: dict[str, str], prefixes=EXTRA_PREFIXES, own: str | None = None) -> str:
     cat = cat_of.get(sid)
     if cat is not None:
         return cat
     for prefix, pcat, _ in prefixes:
         if sid.startswith(prefix):
             return pcat
-    return "unknown"
+    return own if own in OWN_CATEGORIES else "unknown"
 
 
-def subsource_of(sid: str, cat: str, prefixes=EXTRA_PREFIXES) -> str:
+def subsource_of(sid: str, cat: str, cat_of: dict[str, str], prefixes=EXTRA_PREFIXES) -> str:
     for prefix, _, sub in prefixes:
         if sid.startswith(prefix):
             return sub
+    if sid not in cat_of:
+        return "own"
     return "codealpaca" if cat == "codealpaca" else f"nemotron-v2/{cat}"
 
 
-def load_categories(nemotron: Path, codealpaca: Path) -> tuple[dict[str, str], dict[str, Any]]:
-    """uuid -> Nemotron-v2 split (first match in chat, stem, math, code order), then CodeAlpaca-20k ids."""
-    import pyarrow.parquet as pq
-
+def load_categories(nemotron: str, codealpaca: str) -> tuple[dict[str, str], dict[str, Any]]:
+    """uuid -> Nemotron-v2 split (first match in chat, stem, math, code order), then CodeAlpaca-20k ids.
+    An empty argument skips that source."""
     cat: dict[str, str] = {}
     info: dict[str, Any] = {"nemotron_revision_expected": NEMOTRON_REVISION, "uuids_per_split": {},
                             "uuids_in_two_splits": 0}
-    for split in ("chat", "stem", "math", "code"):
+    if nemotron:
+        import pyarrow.parquet as pq
+    for split in ("chat", "stem", "math", "code") if nemotron else ():
         s = set()
-        for f in sorted(glob.glob(str(nemotron / f"{split}-*.parquet"))):
+        for f in sorted(glob.glob(str(Path(nemotron) / f"{split}-*.parquet"))):
             names = pq.read_schema(f).names
             col = "uuid" if "uuid" in names else "id"
             s.update(pq.read_table(f, columns=[col]).column(0).to_pylist())
@@ -523,6 +530,8 @@ def load_categories(nemotron: Path, codealpaca: Path) -> tuple[dict[str, str], d
                 info["uuids_in_two_splits"] += 1
             else:
                 cat[u] = split
+    if not codealpaca:
+        return cat, info
     ca = set()
     with open(codealpaca, encoding="utf-8") as fh:
         for line in fh:
@@ -565,7 +574,7 @@ def process_chunk(task: tuple) -> dict[str, Any]:
             continue
         c["rows_read"] += 1
         r = json.loads(line)
-        cat = category_of(str(r.get("source_id")), cat_of)
+        cat = category_of(str(r.get("source_id")), cat_of, own=r.get("category"))
         c["cat_all:" + cat] += 1
         rid = r.get("id")
         conv = r.get("conversations") or []
@@ -632,7 +641,7 @@ def process_chunk(task: tuple) -> dict[str, Any]:
             c["cat_drop:" + cat] += 1
             over.append((off, rid, r["source_id"], cat, P, R))
             continue
-        rows.append((off, rid, r["source_id"], P, np.asarray(full_ids, dtype=np.int32)))
+        rows.append((off, rid, r["source_id"], P, np.asarray(full_ids, dtype=np.int32), cat))
     return {"fi": fi, "counts": c, "examples": dict(ex), "rows": rows, "over": over,
             "lens": np.asarray(lens, dtype=np.int32).reshape(-1, 2), "over_incl": over_incl, "over_excl": over_excl}
 
@@ -784,10 +793,11 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
         seen.add(r[2])
         dedup.append(r)
     rows = dedup
-    row_cat = np.array([category_of(r[3], cfg.cat_of) for r in rows], dtype=object)
+    row_cat = np.array([r[6] for r in rows], dtype=object)
     cat_all = {k[8:]: v for k, v in counts.items() if k.startswith("cat_all:")}
     if cat_all.get("unknown", 0) and not cfg.allow_category_mismatch:
-        raise SystemExit(f"REFUSING: {cat_all['unknown']} source rows join no category")
+        raise SystemExit(f"REFUSING: {cat_all['unknown']} source rows join no category: give each prompt row a 'category' "
+                         f"of {', '.join(OWN_CATEGORIES)}")
 
     sids = np.array([r[3] for r in rows], dtype=object)
     if cfg.heldout_ids is not None:
@@ -828,7 +838,7 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
             "rows": int(len(idx)), "tokens": int(L.sum()), "response_tokens": int((L - P).sum()),
             "truncated_rows": 0, "rows_without_anchor": int((A == 0).sum()), "anchors_total": int(A.sum()),
             "categories": dict(sorted(collections.Counter(row_cat[idx].tolist()).items())),
-            "subsources": dict(sorted(collections.Counter(subsource_of(rows[i][3], str(row_cat[i]))
+            "subsources": dict(sorted(collections.Counter(subsource_of(rows[i][3], str(row_cat[i]), cfg.cat_of)
                                                           for i in idx).items())),
             "rows_per_source": dict(sorted(collections.Counter(cfg.sources[rows[i][0]].name for i in idx).items())),
             "length_hist": {"total": hist(L), "prompt": hist(P), "response": hist(L - P)},
@@ -838,7 +848,7 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
     by_cat: collections.Counter = collections.Counter()
     for fi, off, rid, sid, cat, P_, R_ in over:
         by_cat[cat] += 1
-        lines.append("\t".join(map(str, (sid, rid, cat, subsource_of(sid, cat), P_, R_, P_ + R_, fi, off))))
+        lines.append("\t".join(map(str, (sid, rid, cat, subsource_of(sid, cat, cfg.cat_of), P_, R_, P_ + R_, fi, off))))
     with open(tmp / "over_max_len.tsv.gz", "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw,
                                                                          mtime=0) as gz:
         gz.write(("\n".join(lines) + "\n").encode())
@@ -927,9 +937,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pool-provenance", default="", help="its provenance.json (per-shard ledgers)")
     ap.add_argument("--extra-gen", nargs="*", default=[],
                     help="new generator outputs (gen_corpus.py), each with <file>.manifest.json")
-    ap.add_argument("--nemotron-dir", required=True,
+    ap.add_argument("--nemotron-dir", default="",
                     help=f"Nemotron-Post-Training-Dataset-v2 @ {NEMOTRON_REVISION[:8]} data/ (chat/stem/math/code)")
-    ap.add_argument("--codealpaca", required=True, help="codealpaca-20k_train.jsonl (with ids)")
+    ap.add_argument("--codealpaca", default="", help="codealpaca-20k_train.jsonl (with ids)")
     ap.add_argument("--max-len", type=int, default=MAX_LEN, help="drop rows longer than this (never cut)")
     ap.add_argument("--heldout-rows", type=int, default=HELDOUT_ROWS)
     ap.add_argument("--heldout-ids", default="",
@@ -974,7 +984,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not sources:
         raise SystemExit("no sources: give --pool and/or --extra-gen")
-    cat_of, cat_info = load_categories(Path(args.nemotron_dir), Path(args.codealpaca))
+    cat_of, cat_info = load_categories(args.nemotron_dir, args.codealpaca)
     tok = Tokenizers(args.snapshot)
     held, held_info = None, None
     if args.heldout_ids and args.heldout_from:

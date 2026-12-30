@@ -18,17 +18,29 @@ The kernels for Gated DeltaNet are included, so SGLang is not needed for trainin
 Training uses the target's own greedy answers, about 600K conversations of at most 4,096 tokens.
 Our corpus is not published here. These steps build one from your prompts.
 
-```bash
-# answers of the target (vLLM, one process per GPU)
-python -m jumpspec.train.gen_corpus --help
-# tokenize, filter and split
-python -m jumpspec.train.prepare_data --help
-# remove duplicates and balance chat, STEM, math and code
-python -m jumpspec.train.corpus600k PREPARED_DIR --out DATA
+Write one prompt per line. `category` is `chat`, `stem`, `math` or `code`:
+
+```json
+{"id": "a-1", "category": "math", "conversations": [{"role": "user", "content": "What is 17 * 23?"}]}
 ```
 
-The description at the top of each file gives the full command and every rule. `corpus600k` stops below 590,000 rows
-unless `--min-rows` is set.
+```bash
+pip install -e ".[generate]"          # vLLM, in its own environment
+SNAP=/path/to/Qwen3.8-27B             # revision 37561816e66b5b9153b1b64c10968c18c1e6f4a0
+
+# answers of the target, one process per GPU
+python -m jumpspec.train.gen_corpus plan --prompts prompts.jsonl --out-dir gen --shards 4
+CUDA_VISIBLE_DEVICES=0 python -m jumpspec.train.gen_corpus generate --input gen/in-0.jsonl --output gen/out-0.jsonl --model $SNAP
+# the same for in-1, in-2 and in-3 on the other GPUs
+
+# tokenize, filter and split
+python -m jumpspec.train.prepare_data --out prepared --snapshot $SNAP --extra-gen gen/out-*.jsonl
+# remove duplicates and balance chat, STEM, math and code
+python -m jumpspec.train.corpus600k prepared --out DATA
+```
+
+The last step stops below 590,000 rows. Set `--min-rows` for a smaller corpus. The description at the top of each file
+gives every rule.
 
 ## 2. Train
 
@@ -41,12 +53,12 @@ bash train.sh epoch2_3
 bash train.sh export       # writes RUN/adapter
 ```
 
-Run the same command again to continue an interrupted step. The number of GPUs must divide 32, the batch size, and it
-may change between runs. `train.sh` lists the variables for more than one node.
+Run the same command again after an interruption. It continues from the last checkpoint, saved every 250 steps, or from
+the start if there is none yet. The number of GPUs must divide 32, the batch size, and it may change between runs. `train.sh` lists the variables for more than one node.
 
 The settings are in `src/jumpspec/train/configs/qwen3.8-27b.json`. Each epoch follows one cosine cycle with a peak
 learning rate of 2e-4. If the loss or the gradient norm rises sharply, the trainer returns to an earlier checkpoint
-and continues at 0.7 times the learning rate.
+and continues at 0.7 times the learning rate. It stops after three such returns. Each checkpoint takes about 6 GB.
 
 ## 3. Serve
 

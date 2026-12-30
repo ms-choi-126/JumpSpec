@@ -1,6 +1,6 @@
 """Write a training checkpoint as a JumpSpec adapter folder, the format SGLang loads.
 
-    python -m jumpspec.train.export --ckpt RUN/epoch3/ckpt-NNNNNNNN --out ADAPTER_DIR
+    python -m jumpspec.train.export --ckpt RUN/epoch2_3/ckpt-NNNNNNNN --out ADAPTER_DIR
 
 Reads ``adapters.pt`` only, so no target weights are needed. The folder holds ``jumpspec_config.json`` and
 ``model.safetensors`` (what the server reads), and ``training.json`` (step, training config, corpus manifest sha256).
