@@ -477,15 +477,15 @@
     A("text", { x: (L + W - Rr) / 2, y: H - 4, "text-anchor": "middle", "font-size": 14, fill: G600 }, xlab);
     var names = Object.keys(data.series), labs = [];
     names.sort(function (a, b) { return (a === OURS) - (b === OURS) || (!!LINE[a]) - (!!LINE[b]); }).forEach(function (k) {
-      var st = LINE[k] || [G200, 1.2, ""], pts = data.series[k].filter(function (v) { return v !== null; });
+      var st = LINE[k] || [G200, 1.2, ""], pts = data.series[k];
       A("path", { d: pts.map(function (v, i) { return (i ? "L" : "M") + xs(X[i]).toFixed(1) + " " + ys(v).toFixed(1); }).join(" "), fill: "none", stroke: st[0], "stroke-width": st[1], "stroke-dasharray": st[2], "stroke-linejoin": "round" });
       pts.forEach(function (v, i) {
         var c = A("circle", { cx: xs(X[i]), cy: ys(v), r: k === OURS ? 4.5 : LINE[k] ? 3 : 2, fill: st[0] });
         S("title", {}, 0, c, k + ", " + xf(X[i]) + ": " + fmt(v, 2) + "×");
       });
-      if (LINE[k]) labs.push({ k: k, y: ys(pts[pts.length - 1]), c: st[0] });
+      if (LINE[k]) labs.push({ k: k, y: ys(pts[n - 1]), c: st[0] });
     });
-    labs.push({ k: "Others", y: ys(data.series["EAGLE-3"].filter(Number).pop()), c: G400 });
+    labs.push({ k: "Others", y: ys(data.series["EAGLE-3"][n - 1]), c: G400 });
     labs.sort(function (a, b) { return a.y - b.y || (b.k === OURS) - (a.k === OURS); });
     for (var i = 1; i < labs.length; i++) labs[i].y = Math.max(labs[i].y, labs[i - 1].y + 16);
     var over = labs[labs.length - 1].y - (H - B); // keep the last label above the axis
