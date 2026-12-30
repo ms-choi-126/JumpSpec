@@ -49,8 +49,6 @@ button { font: inherit; color: inherit; }
 .nav-links a:hover { color: var(--white); }
 .nav .btn-solid { background: var(--white); color: var(--black); }
 .nav .btn-solid:hover { background: var(--g200); }
-.hiring { display: flex; align-items: center; justify-content: center; gap: .45rem; background: var(--red); color: var(--white); font-family: var(--head); font-weight: 500; font-size: .9375rem; line-height: 1.35; padding: .55rem 1.25rem; text-align: center; text-decoration: none; }
-.hiring:hover { text-decoration: underline; text-underline-offset: .2em; }
 
 /* hero */
 .dark { background: var(--black); color: var(--white); }
@@ -68,10 +66,10 @@ button { font: inherit; color: inherit; }
 .hero .btn-line { border-color: var(--g600); background: var(--black); }
 .hero .btn-line:hover { border-color: var(--white); }
 .hero-actions { display: flex; flex-wrap: wrap; gap: .7rem; margin-top: 1.6rem; }
-.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
+.stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; max-width: 46rem; }
 .stat { border: 1px solid var(--g800); border-radius: var(--radius); padding: 1.3rem 1.4rem; background: #0b0b0b; }
 .stat dt { font-size: 1rem; color: var(--g200); }
-.num { font-family: var(--head); font-size: clamp(2.6rem, 5vw, 3.9rem); line-height: 1.05; letter-spacing: -.035em; margin-top: .4rem; font-variant-numeric: tabular-nums; }
+.num { font-family: var(--head); font-size: clamp(2.6rem, 6vw, 5rem); line-height: 1.05; letter-spacing: -.035em; margin-top: .4rem; font-variant-numeric: tabular-nums; }
 .stat:first-child { border-color: var(--red); }
 .stat:first-child .num, #mainHead { color: var(--red); }
 .stats-cond { margin-top: 1.3rem; font-size: .875rem; line-height: 1.5; color: var(--g400); }
@@ -261,7 +259,6 @@ pre { margin: 0; padding: 1.2rem; font-family: var(--mono); font-size: .875rem; 
   br.wide { display: none; }
   .cards { grid-template-columns: minmax(0, 1fr); }
   .panel { padding: 1.1rem; }
-  .hiring { font-size: .8rem; padding-inline: .5rem; gap: .3rem; }
   .hero .btn-lg { padding: .65rem .85rem; font-size: .9375rem; }
   .hero-actions { gap: .5rem; }
   .diagram-wrap { padding: .9rem; }
