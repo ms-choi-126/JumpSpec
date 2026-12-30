@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://ms-choi-126.github.io/JumpSpec/"><img src="docs/assets/readme-hero.png" alt="JumpSpec: verify with all layers, draft from the middle" width="100%"></a>
+  <a href="https://ms-choi-126.github.io/JumpSpec/"><img src="docs/assets/readme-hero.png" alt="JumpSpec: reusing target layers for parallel speculative decoding" width="100%"></a>
 </p>
 
 <p align="center">
@@ -13,16 +13,16 @@
 > final. No license is granted yet: please do not copy, use or redistribute the code, text, figures or results without
 > written permission. See [LICENSE](LICENSE).
 
-JumpSpec is a speculative decoding method that turns the frozen target model into its own drafter. After each
-verification pass, drafting starts from the hidden state at the middle layer and runs only the remaining layers with a
-low-rank adapter. There is no separate draft model to load, and the unmodified target verifies every token, so the
-output distribution stays the same.
+JumpSpec is a speculative decoding method that reuses the frozen target model to draft. A low-rank adapter lets the last
+half of the target's layers draft a block of tokens in parallel, reading the prefix from the key–value cache that
+verification already filled. There is no separate draft model to load, and the unmodified target verifies every token, so
+the output distribution stays the same.
 
 - **Fast on Qwen3.8-27B.** 4.7× the speed of autoregressive decoding, against 3.86× for DSpine, the fastest baseline (+22%).
 - **Fast across models.** 3.86–4.97× the speed of autoregressive decoding over 11 benchmarks, and the fastest method in
   all nine pairings of three smaller models and three GPUs with greedy decoding.
 - **More tokens per round.** 21% more than the fastest baseline on Qwen3-8B.
-- **Cheap to draft.** Starting from the middle takes 46% less forward time than drafting through all layers of Qwen3-4B.
+- **Cheap to draft.** Jumping over the first half cuts forward time per draft token by 46% on Qwen3-4B.
 
 ## How it works
 
