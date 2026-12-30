@@ -6,6 +6,7 @@
   function speedText(id) { return MAIN.T0[id][4].toFixed(id === OURS && MAIN.short ? 1 : 2) + "×"; }
   var RED = "#e21500", G200 = "#d4d4d4", G400 = "#8d8d8d", G600 = "#5a5a5a", G800 = "#2d2d2d";
   var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var SMALL = window.innerWidth <= 720; // charts use larger type on phones
   var $ = function (id) { return document.getElementById(id); };
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -37,22 +38,21 @@
       g.clearRect(0, 0, w, h); g.fillStyle = RED;
       function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
       var narrow = w < 900, N = Math.round(w * h / (narrow ? 14 : 11)), size = narrow ? 1.3 : 1.6;
-      // Ridge: height of the fold at horizontal position x, both in 0..1.
-      function ridge(x) { return 1.04 - .68 * Math.pow(Math.max(0, (x - .58) / .44), 1.9); }
+      // Two folds rise towards the sides and leave the middle clear for the title.
+      function side(x) { return Math.abs(x - .5) * 2; }
+      function ridge(x) { return 1.02 - .74 * Math.pow(Math.max(0, (side(x) - .42) / .58), 1.9) * (x > .5 ? 1 : .62); }
       for (var i = 0; i < N; i++) {
-        var x = rnd(), y = rnd(), p, d = y - ridge(x);
+        var x = rnd(), y = rnd(), p, r = side(x), d = y - ridge(x);
         var fold = .5 + .5 * Math.sin(x * 34 + y * 9 + 2 * Math.sin(y * 7));
         if (d > 0) p = .3 + .35 * Math.exp(-d * 6);
-        else p = .34 * Math.exp(d * 7.5) * (.35 + .9 * fold) * Math.min(1, Math.max(0, (x - .3) / .4));
-        p += .3 * Math.exp(-(1 - y) * 16) * (.12 + x * .8);                        // floor
-        var bx = (x - .87) / .12, by = y / .2;
-        p += .5 * Math.exp(-(bx * bx + by * by) * 1.5) * (.5 + .7 * fold);          // upper cluster
-        if (narrow) p *= Math.max(0, Math.min(1, (y - .8) / .12), Math.min(.8, (.13 - y) / .08)); // keep the text clear
-        else if (y > .3 && y < .76 && x < .74) p *= Math.max(0, (x - .64) / .1);
+        else p = .34 * Math.exp(d * 7.5) * (.35 + .9 * fold) * Math.min(1, Math.max(0, (r - .5) / .4));
+        p += .3 * Math.exp(-(1 - y) * 16) * (.12 + r * .8);                        // floor
+        if (narrow) p *= Math.max(0, Math.min(1, (y - .86) / .1));                 // keep the text clear
+        else if (y < .86) p *= Math.min(1, Math.max(0, (r - .66) / .16));
         if (rnd() < p) g.fillRect(x * w, y * h, size, size);
       }
-      if (!narrow) for (i = 0; i < 1500; i++) {                                     // bright ridge line
-        var t = .6 + .42 * rnd();
+      if (!narrow) for (i = 0; i < 1800; i++) {                                     // bright ridge lines
+        var u = Math.sqrt(rnd()), t = rnd() < .62 ? .74 + .27 * u : .24 * (1 - u);
         g.fillRect(t * w + (rnd() - .5) * 3, ridge(t) * h + (rnd() + rnd() - 1) * 5, size, size);
       }
     }
@@ -297,7 +297,7 @@
     (parent || svg).appendChild(e); return e;
   }
   function T(x, y, txt, at, st) {
-    var a = { x: x, y: y, "font-size": 14, fill: G600 };
+    var a = { x: x, y: y, "font-size": SMALL ? 19 : 15, fill: G600 };
     for (var k in at) a[k] = at[k];
     return S("text", a, st, null, txt);
   }
@@ -465,7 +465,8 @@
   // Brand rule: ours red, baselines black and gray. Dashes and direct labels keep the grays apart.
   var LINE = { "JumpSpec": [RED, 3, ""], "DSpark": ["#000000", 1.6, ""], "DSpine": [G600, 1.6, ""], "DFlash 2": [G400, 1.6, ""], "SoloSpec": [G600, 1.6, "5 4"] };
   function sweep(id, data, ymax, xlab, xf, mark) {
-    var root = $(id), W = 560, H = 350, L = 40, Rr = 92, Tp = 12, B = 48, X = data.x, n = X.length;
+    var root = $(id), W = SMALL ? 370 : 480, H = SMALL ? 300 : 320, L = 40, Rr = 92, Tp = 12, B = 48, X = data.x, n = X.length;
+    root.setAttribute("viewBox", "0 0 " + W + " " + H);
     function xs(v) { return L + 10 + Math.log2(v / X[0]) / Math.log2(X[n - 1] / X[0]) * (W - L - Rr - 20); }
     function ys(v) { return Tp + (ymax - v) / (ymax - .5) * (H - Tp - B); }
     function A(tag, at, txt) { return S(tag, at, 0, root, txt); }
