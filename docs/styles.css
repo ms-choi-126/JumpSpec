@@ -66,7 +66,8 @@ button { font: inherit; color: inherit; }
 .stat:first-child { border-color: var(--red); }
 .stat:first-child .num, #mainHead { color: var(--red); }
 .stats-cond { margin-top: 1.3rem; font-size: .875rem; line-height: 1.5; color: var(--g400); }
-.note small { display: block; font-size: .75rem; color: var(--g400); }
+.note b, .note span { display: block; font-size: 1.0625rem; color: var(--white); }
+.note b { font-weight: 600; }
 .note { margin-top: .35rem; font-size: .875rem; color: var(--g200); line-height: 1.45; }
 
 /* sections */

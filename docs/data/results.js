@@ -23,9 +23,9 @@ window.JS_RESULTS = {
   },
   // First screen: greedy mean speedup and the fastest baseline. 27B is read from main, the others are on B200.
   hero: {
-    "Qwen3.8-27B":  { name: "DSpine", tag: "SOTA, official release" },
-    "Qwen3-8B":     { ours: 4.97, methods: 14 },
-    "Qwen3-4B":     { ours: 4.48, methods: 14 }
+    "Qwen3.8-27B":  { name: "DSpine" },
+    "Qwen3-8B":     { ours: 4.97, name: "DSpine", sota: 4.40, methods: 14 },
+    "Qwen3-4B":     { ours: 4.48, name: "DSpine", sota: 4.29, methods: 14 }
   },
   targets: {
     "Qwen3-8B": {

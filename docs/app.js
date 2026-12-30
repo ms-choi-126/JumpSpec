@@ -19,12 +19,12 @@
 
   document.querySelectorAll("#heroStats .stat").forEach(function (el) {
     var id = el.dataset.target, h = R.hero[id], note = el.querySelector(".note");
-    if (id === MAIN.target) { h.ours = MAIN.T0[OURS][4]; h.base = MAIN.T0[h.name][4]; } // one source for the headline target
+    if (id === MAIN.target) { // one source for the headline target
+      h.ours = MAIN.T0[OURS][4]; h.sota = MAIN.T0[h.name][4]; h.methods = Object.keys(MAIN.T0).length;
+    }
     el.querySelector(".num").textContent = h.ours.toFixed(2) + "×";
-    if (h.name) {
-      note.textContent = Math.round((h.ours / h.base - 1) * 100) + "% faster than " + h.name;
-      note.appendChild(document.createElement("small")).textContent = h.tag;
-    } else note.textContent = "Fastest of " + h.methods + " methods";
+    note.appendChild(document.createElement("b")).textContent = "Fastest of " + h.methods + " methods";
+    note.appendChild(document.createElement("span")).textContent = Math.round((h.ours / h.sota - 1) * 100) + "% faster than SOTA (" + h.name + ")";
   });
 
   /* ---------------- Hero dots ---------------- */
