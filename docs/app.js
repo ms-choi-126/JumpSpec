@@ -3,7 +3,7 @@
   "use strict";
   var R = window.JS_RESULTS, P = window.JS_PROMPTS;
   var OURS = "JumpSpec", MAIN = R.main, AR = MAIN.arTokS;
-  function speedText(id) { return MAIN.T0[id][4].toFixed(id === OURS && MAIN.short ? 1 : 2) + "×"; }
+  function speedText(id) { return MAIN.T0[id][4].toFixed(2) + "×"; }
   var RED = "#e21500", G200 = "#d4d4d4", G400 = "#8d8d8d", G600 = "#5a5a5a", G800 = "#2d2d2d";
   var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   var SMALL = window.innerWidth <= 720; // charts use larger type on phones
@@ -19,8 +19,8 @@
 
   document.querySelectorAll("#heroStats .stat").forEach(function (el) {
     var id = el.dataset.target, h = R.hero[id], note = el.querySelector(".note");
-    if (id === MAIN.target) { h.ours = MAIN.T0[OURS][4]; h.base = MAIN.T0[h.name][4]; h.short = MAIN.short; } // one source for the headline target
-    el.querySelector(".num").textContent = h.ours.toFixed(h.short ? 1 : 2) + "×";
+    if (id === MAIN.target) { h.ours = MAIN.T0[OURS][4]; h.base = MAIN.T0[h.name][4]; } // one source for the headline target
+    el.querySelector(".num").textContent = h.ours.toFixed(2) + "×";
     if (h.name) {
       note.textContent = Math.round((h.ours / h.base - 1) * 100) + "% faster than " + h.name;
       note.appendChild(document.createElement("small")).textContent = h.tag;
@@ -302,12 +302,13 @@
     for (var k in at) a[k] = at[k];
     return S("text", a, st, null, txt);
   }
-  // Layers run left to right, tokens are rows. Drafting enters at the middle and never runs the left half.
+  // Layers run left to right, tokens are rows, as in Figure 1 of the paper.
   (function diagram() {
-    var M = SMALL, W = M ? 420 : 1080, XA = M ? 34 : 176, XB = M ? 348 : 916, mid = (XA + XB) / 2;
-    var P = M ? 25 : 31, H = M ? 17 : 21, C = 12, cw = (XB - XA) / C, N = 6, BN = 5, acc = 3, top = M ? 34 : 42;
-    var low = top + N * P + (M ? 58 : 62), end = low + BN * P, fs = M ? 15 : 15;
-    svg.setAttribute("viewBox", "0 0 " + W + " " + (end + (M ? 4 : 6)));
+    var M = SMALL, W = M ? 420 : 1080, XA = M ? 62 : 200, XB = M ? 330 : 896, mid = (XA + XB) / 2;
+    var P = M ? 27 : 33, H = M ? 21 : 25, C = 12, cw = (XB - XA) / C, top = M ? 34 : 42, bw = M ? 46 : 58, fs = 15;
+    var OLD = ["cat", "sat", "on", "the", "mat"], NEW = ["soft", "rug", "by", "the", "door"], N = OLD.length, BN = NEW.length, acc = 2;
+    var join = top + N * P + (M ? 26 : 30), low = join + (M ? 34 : 40), end = low + BN * P, XT = XA - bw - 8, XO = XB + (M ? 26 : 34);
+    svg.setAttribute("viewBox", "0 0 " + W + " " + (end + 4));
     function y(i) { return top + i * P; }
     function yb(i) { return low + i * P; }
     function cell(c, yy, fill, st, delay) {
@@ -316,52 +317,56 @@
       return e;
     }
     function text(x, yy, s, at, st) { var a = { "font-size": fs, fill: "#000000" }; for (var k in at) a[k] = at[k]; return T(x, yy, s, a, st); }
+    function token(x, yy, s, look, st, delay) {
+      var c = { plain: ["#ffffff", G400, "#000000"], off: ["#ffffff", G200, G400], mask: ["#ffffff", RED, RED], ours: [RED, RED, "#ffffff"], bonus: ["#000000", "#000000", "#ffffff"] }[look];
+      var b = S("rect", { x: x, y: yy, width: bw, height: H, rx: 3, fill: c[0], stroke: c[1] }, st);
+      if (look === "mask") b.setAttribute("stroke-dasharray", "4 3");
+      var t = text(x + bw / 2, yy + H / 2 + 5, s, { "text-anchor": "middle", fill: c[2] }, st);
+      if (delay) { b.setAttribute("data-d", delay); t.setAttribute("data-d", delay); }
+    }
     var defs = S("defs", {}), mk = S("marker", { id: "arr", viewBox: "0 0 10 10", refX: 7, refY: 5, markerWidth: 5, markerHeight: 5, orient: "auto" }, 0, defs);
     S("path", { d: "M0 0 L10 5 L0 10 z", fill: RED }, 0, mk);
-    var midText = { "text-anchor": "middle", fill: G600 }, endText = { "text-anchor": "end", fill: G600 };
-    text(XA, top - 14, M ? "First layer" : "First layer", { fill: G600 });
-    text(mid, top - 14, "Middle", midText);
-    text(XB, top - 14, "Last layer", endText);
-    if (!M) {
-      text(0, y(0) + 16, "Verify", { "font-size": 20 }); text(0, y(0) + 38, "every layer", { fill: G600 });
-      text(0, yb(0) + 16, "Draft", { "font-size": 20 }); text(0, yb(0) + 38, "last half only", { fill: G600 });
-    } else text(0, low - 14, "Next block", {});
-    var i, c;
+    text(XA, top - 14, "First layer", { fill: G600 });
+    text(mid, top - 14, "Middle", { "text-anchor": "middle", fill: G600 });
+    text(XB, top - 14, "Last layer", { "text-anchor": "end", fill: G600 });
+    if (!M) { text(0, y(0) + 19, "Verify", { "font-size": 20 }); text(0, yb(0) + 19, "Draft", { "font-size": 20 }); }
+    var i, c, q;
     for (i = 0; i < N; i++) {
-      var ok = i <= acc, base = y(i) + H - (M ? 4 : 5);
-      text(XA - 10, base, i ? "d" + i : "x", { "text-anchor": "end" });
+      var ok = i <= acc;
+      token(XT, y(i), OLD[i], "plain");
       for (c = 0; c < C; c++) {
-        cell(c, y(i), "#e4e4e4");
-        cell(c, y(i), G800, 1, c * 60);
-        if (!ok) { var q = cell(c, y(i), G200, 2); q.setAttribute("stroke", G200); q.setAttribute("stroke-width", 1); }
+        cell(c, y(i), "#e4e4e4"); cell(c, y(i), G800, 1, c * 60);
+        if (!ok) { q = cell(c, y(i), G200, 2); q.setAttribute("stroke", G200); }
       }
-      if (i) text(XB + (M ? 14 : 18), base, ok ? "✓" : "✕", { "text-anchor": "middle", fill: ok ? "#000000" : G400 }, 2);
+      if (!ok) token(XT, y(i), OLD[i], "off", 2);
+      if (i) text(XB + (M ? 13 : 17), y(i) + H / 2 + 5, ok ? "✓" : "✕", { "text-anchor": "middle", fill: ok ? "#000000" : G400 }, 2);
     }
-    function token(x, yy, st, delay) {                       // the bonus token, a red square
-      var r = S("rect", { x: x, y: yy - 2, width: H + 4, height: H + 4, rx: 3, fill: RED }, st);
-      var t = text(x + H / 2 + 2, yy + H - (M ? 4 : 5), "b", { "text-anchor": "middle", fill: "#ffffff" }, st);
-      if (delay) { r.setAttribute("data-d", delay); t.setAttribute("data-d", delay); }
-    }
-    token(XB + (M ? 28 : 36), y(acc), 2, 250);
-    if (M) text(W, y(acc + 1) + H, "bonus", { "text-anchor": "end" }, 2);
-    else text(XB + 68, y(acc) + 16, "Bonus token", {}, 2);
-    // Step 3: the jump
-    var in0 = yb(2) + H / 2;
-    S("rect", { x: XA + 1.5, y: low, width: mid - XA - 3, height: end - low - (P - H), rx: 3, fill: "none", stroke: G400, "stroke-dasharray": "4 5" }, 3);
-    token(XA - H - 8, yb(2), 3);
-    S("path", { d: "M" + mid + " " + (y(acc) + H / 2) + " V " + (low - 2), fill: "none", stroke: RED, "stroke-width": 2.5, pathLength: 1, "class": "draw" }, 3);
+    // Step 2: the last accepted token yields the bonus token
+    token(XO, y(acc), "my", "bonus", 2, 250);
+    text(XO + bw / 2, y(acc) - 9, "Bonus", { "text-anchor": "middle" }, 2).setAttribute("data-d", 250);
+    // Step 3: the middle-layer state and the bonus token enter the block at the middle layer
+    function line(d, delay) { var e = S("path", { d: d, fill: "none", stroke: RED, "stroke-width": 2.5, pathLength: 1, "class": "draw" }, 3); if (delay) e.setAttribute("data-d", delay); return e; }
+    line("M" + mid + " " + (y(acc) + H / 2) + " V " + (join - 11));
+    line("M" + (XO + bw / 2) + " " + (y(acc) + H + 2) + " V " + join + " H " + (mid + 12));
     S("circle", { cx: mid, cy: y(acc) + H / 2, r: M ? 6 : 7, fill: RED, stroke: "#ffffff", "stroke-width": 2 }, 3);
-    if (!M) text(mid + 14, low - 24, "Middle-layer state", {}, 3);
-    S("path", { d: "M" + (XA + 2) + " " + in0 + " C " + (XA + (mid - XA) * .25) + " " + (low - 8) + " " + (XA + (mid - XA) * .75) + " " + (low - 8) + " " + (mid - 14) + " " + (in0 - 9), fill: "none", stroke: RED, "stroke-width": 3, pathLength: 1, "class": "draw" }, 3);
-    S("path", { d: "M" + (mid - 16) + " " + (in0 - 11) + " L " + (mid - 5) + " " + (in0 - 1), fill: "none", stroke: RED, "stroke-width": 3, "marker-end": "url(#arr)" }, 3).setAttribute("data-d", 550);
-    text((XA + mid) / 2, yb(3) + H, "Jump", { "text-anchor": "middle", "font-size": M ? 17 : 22, fill: RED }, 3);
-    S("rect", { x: mid - 4, y: low, width: 4, height: end - low - (P - H), rx: 2, fill: RED }, 3).setAttribute("data-d", 500);
-    // Step 4: the last half drafts every row at once
+    S("circle", { cx: mid, cy: join, r: 11, fill: "#ffffff", stroke: RED, "stroke-width": 2 }, 3);
+    S("path", { d: "M" + (mid - 5) + " " + join + " H " + (mid + 5) + " M " + mid + " " + (join - 5) + " V " + (join + 5), stroke: RED, "stroke-width": 2 }, 3);
+    text(mid - 18, join + 5, "Middle-layer state", { "text-anchor": "end" }, 3);
+    text((mid + XO + bw / 2) / 2, join - 8, M ? "Bonus" : "Bonus token", { "text-anchor": "middle" }, 3);
+    line("M" + mid + " " + (join + 11) + " V " + (low - 1), 450);
+    S("rect", { x: XA + 1.5, y: low, width: mid - XA - 7, height: end - low - (P - H), rx: 3, fill: "none", stroke: G400, "stroke-dasharray": "4 5" }, 3);
+    S("rect", { x: mid - 2, y: low, width: 4, height: end - low - (P - H), rx: 2, fill: RED }, 3).setAttribute("data-d", 600);
+    var jy = yb(2) + H / 2, sp = mid - XA;
+    line("M" + (XA + 8) + " " + jy + " C " + (XA + sp * .28) + " " + (low - 14) + " " + (XA + sp * .72) + " " + (low - 14) + " " + (mid - 19) + " " + (jy - 11), 300);
+    S("path", { d: "M" + (mid - 21) + " " + (jy - 13) + " L " + (mid - 8) + " " + (jy - 1), fill: "none", stroke: RED, "stroke-width": 3, "marker-end": "url(#arr)" }, 3).setAttribute("data-d", 800);
+    text(XA + sp / 2, yb(3) + H / 2 + 7, "Jump", { "text-anchor": "middle", "font-size": M ? 17 : 22, fill: RED }, 3);
+    // Step 4: the last half turns every mask into a token in one pass
     for (i = 0; i < BN; i++) {
+      token(XT, yb(i), "[M]", "mask", 3, 100);
+      token(XO, yb(i), "[M]", "mask", 3, 100);
       for (c = C / 2; c < C; c++) { cell(c, yb(i), "#e4e4e4"); cell(c, yb(i), RED, 4, (c - C / 2) * 90); }
-      text(XB + (M ? 14 : 18), yb(i) + H - (M ? 4 : 5), "d" + (i + 1), { "text-anchor": M ? "start" : "middle", fill: RED }, 4).setAttribute("data-d", 600);
+      token(XO, yb(i), NEW[i], "ours", 4, 650);
     }
-    if (!M) { text(XB + 46, yb(2) + 7, "All tokens", {}, 4).setAttribute("data-d", 600); text(XB + 46, yb(2) + 26, "in one pass", {}, 4).setAttribute("data-d", 600); }
   })();
   var stepEls = document.querySelectorAll(".step"), cur = 1, autoTimer = null;
   function show(e, on, delay) {
@@ -412,10 +417,10 @@
   }
   // One bar chart with its own temperature and category switches.
   function chart(o) {
-    var temp = "T0", col = 4, tg = o.data;
+    var temp = "T0", col = 4, tg = o.sets ? o.sets[o.models[0]] : o.data;
     function val(n, v, times) {
       if (v == null) return "–";
-      return fmt(v, tg.short && n === OURS ? 1 : 2) + (times ? "×" : "");
+      return fmt(v, 2) + (times ? "×" : "");
     }
     function draw() {
       var D = tg[temp], box = $(o.bars), max = 6;
@@ -444,17 +449,16 @@
         table($(o.table), ["Method"].concat(tg.benches, ["Mean"]), Object.keys(B).map(function (n) { return [n].concat(B[n].concat(D[n][4]).map(function (v) { return val(n, v); })); }));
       } else table($(o.table), ["Method"].concat(COLS, ["Tokens per round (mean)"]), Object.keys(D).map(function (n) { return [n].concat(D[n].map(function (v, i) { return val(n, v, i < 5); })); }));
     }
-    seg($(o.controls), "Decoding", TEMPNAMES, 0, function (i) { temp = TEMPS[i]; draw(); });
+    if (o.sets) seg($(o.controls), "Model", o.models, 0, function (i) { tg = o.sets[o.models[i]]; draw(); });
+    if (tg.T1) seg($(o.controls), "Decoding", TEMPNAMES, 0, function (i) { temp = TEMPS[i]; draw(); });
     seg($(o.controls), "Category", COLS, 4, function (i) { col = i; draw(); });
     draw();
   }
   chart({ data: MAIN, controls: "mainControls", bars: "mainBars", table: "mainTable", onDraw: function (v, col, temp) {
     $("mainHead").textContent = v;
-    $("mainLede").textContent = (col === 4 ? "Mean speedup over 11 benchmarks" : COLS[col] + " speedup") + " against autoregressive decoding. " + TEMPNAMES[TEMPS.indexOf(temp)] + ", GB300, batch size 1.";
+    $("mainLede").textContent = (col === 4 ? "Mean of 11 benchmarks" : COLS[col]) + ", " + TEMPNAMES[TEMPS.indexOf(temp)].toLowerCase() + ", GB300, batch size 1.";
   } });
-  var SUB = R.targets["Qwen3-8B"];
-  $("resLede").textContent = SUB.note.replace(/ · /g, ", ") + ". " + SUB.baselineNote;
-  chart({ data: SUB, controls: "subControls", bars: "bars", table: "resTable", axis: true });
+  chart({ sets: R.targets, models: Object.keys(R.targets), controls: "subControls", bars: "bars", table: "resTable", axis: true });
 
   var gridTemp = "T0";
   seg($("gridControls"), "Decoding", TEMPNAMES, 0, function (i) { gridTemp = TEMPS[i]; grid(); });
@@ -466,8 +470,8 @@
     Object.keys(D).forEach(function (m) {
       var tr = el("tr"), name = el("th", "", m); name.scope = "row"; tr.appendChild(name);
       D[m].forEach(function (v) {
-        var lost = Array.isArray(v), td = el("td", lost ? "" : "win", fmt(lost ? v[0] : v, 2) + "×");
-        if (lost) td.appendChild(el("small", "", v[1] + " " + fmt(v[2], 2) + "×"));
+        var td = el("td", v[0] > v[2] ? "win" : "", fmt(v[0], 2) + "×");
+        td.appendChild(el("small", "", v[1] + " " + fmt(v[2], 2) + "×"));
         tr.appendChild(td);
       });
       tb.appendChild(tr);
@@ -475,6 +479,9 @@
     t.appendChild(tb);
   }
   grid();
+  table($("epochTable"), ["Method", "Greedy", "Tokens per round", "Sampling", "Tokens per round"], Object.keys(R.epochs).map(function (n) {
+    return [n].concat(R.epochs[n].map(function (v, i) { return fmt(v, 2) + (i % 2 ? "" : "×"); }));
+  }));
 
   /* ---------------- Layer placement and tokens per round ---------------- */
   (function place() {

@@ -2,51 +2,33 @@
 // Rows: [Math, Code, Chat, Knowledge, Mean, accept length]. null = not reported.
 window.JS_RESULTS = {
   preview: true,
-  // Headline target. Not final: JumpSpec values are estimates projected from an early check of the 1-epoch drafter.
-  // When the full evaluation is in: replace every JumpSpec row here and drop short. Baselines are measured.
-  // Rows: [Math, Code, Chat, Knowledge, Mean, accept length]. null = not recorded.
-  main: { target: "Qwen3.8-27B", arTokS: 107.2, short: true,
+  // Headline target, measured on the full benchmark sets with the 1-epoch drafter.
+  // Sampling: add T1 and B1 back with the measured JumpSpec row. The page shows the switch once T1 exists.
+  main: { target: "Qwen3.8-27B", arTokS: 102.4,
     T0: {
-      "JumpSpec": [5.6, 5.2, 3.5, 4.2, 4.7, 7.1],
+      "JumpSpec": [5.54, 4.43, 3.14, 4.03, 4.31, 7.50],
       "DSpine":   [4.68, 4.56, 2.70, 3.30, 3.86, 5.95],
       "DSpark":   [4.17, 3.97, 2.88, 3.22, 3.59, 4.78],
       "DFlash 2": [4.06, 3.72, 2.64, 3.17, 3.42, 5.17],
       "SoloSpec": [3.69, 2.90, 2.16, 2.77, 2.89, null]
     },
-    T1: {
-      "JumpSpec": [5.1, 4.8, 3.1, 3.8, 4.2, null],
-      "DSpine":   [4.03, 4.08, 2.35, 2.86, 3.37, 5.46],
-      "DSpark":   [3.78, 3.65, 2.42, 2.85, 3.21, 4.23],
-      "DFlash 2": [3.86, 3.54, 2.43, 2.97, 3.22, 4.88],
-      "SoloSpec": [3.18, 2.62, 1.73, 2.26, 2.47, null]
-    },
     benches: ["GSM8K", "MATH", "AIME", "HumanEval", "MBPP", "LCB", "MT-Bench", "Arena", "Alpaca", "GPQA", "MMLU-Pro"],
     B0: {
-      "JumpSpec": [6.0, 5.6, 5.3, 6.3, 5.1, 4.1, 3.4, 4.0, 3.1, 4.2, 4.1],
+      "JumpSpec": [5.51, 5.77, 5.35, 5.49, 4.21, 3.59, 3.13, 3.54, 2.76, 4.07, 3.98],
       "DSpine":   [4.92, 4.76, 4.36, 5.80, 4.62, 3.26, 2.57, 3.19, 2.34, 3.39, 3.21],
       "DSpark":   [4.28, 4.20, 4.02, 4.63, 3.88, 3.41, 2.88, 3.17, 2.60, 3.25, 3.19],
       "DFlash 2": [4.15, 4.13, 3.91, 4.27, 3.92, 2.98, 2.58, 2.91, 2.43, 3.17, 3.18],
       "SoloSpec": [3.49, 3.85, 3.72, 3.53, 2.52, 2.65, 2.16, 2.44, 1.88, 2.83, 2.72]
-    },
-    B1: {
-      "JumpSpec": [5.4, 5.1, 4.8, 5.9, 4.7, 3.7, 3.0, 3.5, 2.7, 3.8, 3.7],
-      "DSpine":   [4.17, 4.15, 3.77, 5.23, 4.14, 2.86, 2.26, 2.78, 2.01, 2.92, 2.80],
-      "DSpark":   [3.92, 3.82, 3.60, 4.34, 3.65, 2.97, 2.42, 2.66, 2.17, 2.84, 2.86],
-      "DFlash 2": [3.98, 3.93, 3.68, 4.11, 3.70, 2.79, 2.41, 2.64, 2.24, 2.96, 2.98],
-      "SoloSpec": [3.10, 3.34, 3.11, 3.23, 2.40, 2.24, 1.78, 1.91, 1.49, 2.30, 2.23]
     }
   },
   // First screen: greedy mean speedup and the fastest baseline. 27B is read from main, the others are on B200.
   hero: {
     "Qwen3.8-27B":  { name: "DSpine", tag: "SOTA, official release" },
     "Qwen3-8B":     { ours: 4.97, methods: 14 },
-    "Qwen3-4B":     { ours: 4.48, methods: 14 },
-    "Llama-3.2-3B": { ours: 4.22, methods: 13 }
+    "Qwen3-4B":     { ours: 4.48, methods: 14 }
   },
   targets: {
     "Qwen3-8B": {
-      note: "H200 · batch size 1 · 11 benchmarks",
-      baselineNote: "Every trained drafter uses the same corpus and one epoch.",
       T0: {
         "JumpSpec":  [5.75, 4.83, 2.98, 4.44, 4.50, 6.98],
         "DSpine":    [5.29, 4.46, 2.61, 4.00, 4.10, 5.75],
@@ -69,14 +51,42 @@ window.JS_RESULTS = {
         "FlexDraft": [2.72, 2.57, 1.76, 2.09, 2.30, 3.31],
         "EAGLE-3":   [2.58, 2.37, 1.66, 2.07, 2.18, 4.62]
       }
+    },
+    "Qwen3-4B": {
+      T0: {
+        "JumpSpec": [5.26, 4.34, 2.72, 4.03, 4.09, 6.69],
+        "DSpine": [4.96, 4.19, 2.51, 3.77, 3.86, 5.61],
+        "DFlash 2": [4.85, 4.18, 2.48, 3.71, 3.81, 5.58],
+        "DFlash": [4.56, 3.88, 2.40, 3.51, 3.59, 4.76],
+        "Domino": [4.34, 3.70, 2.23, 3.31, 3.40, 5.33],
+        "DSpark": [3.99, 3.59, 2.44, 3.33, 3.34, 4.49],
+        "FlexDraft": [3.80, 3.21, 2.13, 2.92, 3.02, 4.20],
+        "SoloSpec": [3.18, 2.82, 2.12, 2.70, 2.70, 6.65],
+        "EAGLE-3": [2.89, 2.54, 1.74, 2.27, 2.37, 5.14]
+      },
+      T1: {
+        "JumpSpec": [3.41, 3.16, 2.12, 2.73, 2.86, 5.22],
+        "DFlash 2": [3.37, 3.18, 2.05, 2.64, 2.83, 4.49],
+        "DSpine": [3.38, 3.13, 2.05, 2.67, 2.82, 4.51],
+        "DFlash": [3.26, 2.97, 2.02, 2.57, 2.72, 3.94],
+        "DSpark": [3.07, 3.00, 2.07, 2.55, 2.68, 3.84],
+        "Domino": [3.06, 2.87, 1.85, 2.38, 2.55, 4.30],
+        "FlexDraft": [2.64, 2.47, 1.78, 2.14, 2.27, 3.36],
+        "SoloSpec": [2.53, 2.36, 1.82, 2.15, 2.22, 5.86],
+        "EAGLE-3": [2.30, 2.10, 1.48, 1.87, 1.94, 4.64]
+      }
     }
   },
-  // Mean speedup of JumpSpec per target and GPU. A losing cell also names the fastest method.
+  // Mean speedup of JumpSpec per target and GPU, with the fastest baseline.
   gpus: ["H100", "H200", "B200"],
   grid: {
-    T0: { "Qwen3-8B": [4.67, 4.50, 4.97], "Qwen3-4B": [4.12, 4.09, 4.48], "Llama-3.2-3B": [4.05, 3.86, 4.22] },
-    T1: { "Qwen3-8B": [3.13, 3.04, 3.46], "Qwen3-4B": [2.88, 2.86, 3.25], "Llama-3.2-3B": [1.59, [1.51, "DFlash", 1.57], [1.71, "DFlash", 1.75]] }
+    T0: { "Qwen3-8B": [[4.67, "DSpine", 4.17], [4.50, "DSpine", 4.10], [4.97, "DSpine", 4.40]],
+          "Qwen3-4B": [[4.12, "DSpine", 3.98], [4.09, "DSpine", 3.86], [4.48, "DSpine", 4.29]] },
+    T1: { "Qwen3-8B": [[3.13, "DSpine", 2.94], [3.04, "DSpine", 2.90], [3.46, "DSpine", 3.22]],
+          "Qwen3-4B": [[2.88, "DSpine", 2.84], [2.86, "DFlash 2", 2.83], [3.25, "DSpine", 3.20]] }
   },
+  // Qwen3-4B after three epochs, GB300: [greedy speedup, tokens per round, sampling speedup, tokens per round].
+  epochs: { "JumpSpec": [4.74, 6.75, 3.40, 5.22], "DSpine": [4.65, 6.23, 3.38, 4.88], "DFlash 2": [4.52, 6.20, 3.30, 4.86] },
   // Qwen3-4B, H100, greedy: [name, zero-based layers used, tokens per round, speedup].
   placement: { layers: 36, rows: [
     ["First half",  function (i) { return i < 18; }, 3.77, 2.41],

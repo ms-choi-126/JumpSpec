@@ -9,7 +9,7 @@
 <meta name="description" content="JumpSpec jumps over the first half of a frozen target model and drafts blocks of tokens in parallel with the remaining layers.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="JumpSpec: Reusing Target Layers for Parallel Speculative Decoding">
-<meta property="og:description" content="JumpSpec jumps over the first half of a frozen language model and drafts a block of tokens with the rest. The full model verifies every one.">
+<meta property="og:description" content="JumpSpec jumps over the first half of a frozen language model and drafts a block of tokens with the rest.">
 <meta property="og:url" content="https://ms-choi-126.github.io/JumpSpec/">
 <meta property="og:image" content="https://ms-choi-126.github.io/JumpSpec/assets/cover.png">
 <meta property="og:image:width" content="1200">
@@ -66,21 +66,16 @@
           <dd class="num"></dd>
           <dd class="note"></dd>
         </div>
-        <div class="stat" data-target="Llama-3.2-3B">
-          <dt>Llama-3.2-3B</dt>
-          <dd class="num"></dd>
-          <dd class="note"></dd>
-        </div>
       </dl>
-      <p class="stats-cond">Speedup over autoregressive decoding, greedy, batch size 1. <br class="wide">Qwen3.8-27B runs on GB300, the others on B200.</p>
+      <p class="stats-cond">Speedup over autoregressive decoding. Greedy, batch size 1. 27B on GB300, 8B and 4B on B200.</p>
     </div>
   </section>
 
   <section class="demo dark" id="demo">
     <div class="container">
       <div class="section-head">
-        <h2>Same answer, three speeds</h2>
-        <p class="section-lede">Each shaded run of text is one round. JumpSpec adds more tokens in each.</p>
+        <h2>Demo</h2>
+        <p class="section-lede">Each shaded run of text is one round.</p>
       </div>
 
       <div class="player">
@@ -111,20 +106,19 @@
     <div class="container">
       <div class="section-head">
         <h2>Jump over the first half</h2>
-        <p class="section-lede">The last half of the frozen model drafts a whole block in parallel. <br class="wide">On Qwen3-4B, this takes 46% less time than drafting with every layer.</p>
       </div>
 
       <div class="method-grid">
         <ol class="steps" id="steps">
-          <li class="step is-on" data-step="1"><button type="button"><span class="step-n">1</span><span><strong>Verify</strong><span class="step-t">The target checks the drafts with all of its layers.</span></span></button></li>
-          <li class="step" data-step="2"><button type="button"><span class="step-n">2</span><span><strong>Accept</strong><span class="step-t">It keeps the correct drafts and adds a bonus token.</span></span></button></li>
-          <li class="step" data-step="3"><button type="button"><span class="step-n">3</span><span><strong>Jump</strong><span class="step-t">The next block starts at the middle, from the state saved there and the bonus token.</span></span></button></li>
-          <li class="step" data-step="4"><button type="button"><span class="step-n">4</span><span><strong>Draft</strong><span class="step-t">The last half drafts the whole block in one pass.</span></span></button></li>
+          <li class="step is-on" data-step="1"><button type="button"><span class="step-n">1</span><span><strong>Verify</strong><span class="step-t">All layers check the drafts.</span></span></button></li>
+          <li class="step" data-step="2"><button type="button"><span class="step-n">2</span><span><strong>Accept</strong><span class="step-t">Correct drafts stay, and a bonus token is added.</span></span></button></li>
+          <li class="step" data-step="3"><button type="button"><span class="step-n">3</span><span><strong>Jump</strong><span class="step-t">Masks enter at the middle with the bonus token.</span></span></button></li>
+          <li class="step" data-step="4"><button type="button"><span class="step-n">4</span><span><strong>Draft</strong><span class="step-t">The last half fills every mask in one pass.</span></span></button></li>
         </ol>
         <figure class="diagram-wrap">
           <svg id="diagram" viewBox="0 0 1080 460" role="img" aria-labelledby="diagTitle diagDesc">
             <title id="diagTitle">One JumpSpec round</title>
-            <desc id="diagDesc">Drafted tokens pass through all layers for verification. The next block starts at the middle layer and runs only the final layers.</desc>
+            <desc id="diagDesc">Drafted tokens pass through all layers for verification. The middle-layer state and the bonus token enter the next block at the middle layer, and the last half turns every mask into a token.</desc>
           </svg>
         </figure>
       </div>
@@ -133,15 +127,13 @@
       <div class="pair">
         <figure class="panel">
           <h3>Why the last half?</h3>
-          <p class="panel-lede">Of four placements of 18 layers, the last 18 are the fastest.</p>
           <div class="place" id="place" role="table" aria-label="Speedup by draft layer placement"></div>
-          <figcaption>Qwen3-4B, H100, greedy, a quarter of the training corpus. Filled bars are the layers used for drafting.</figcaption>
+          <figcaption>Qwen3-4B, 18 of 36 layers, H100, greedy, 1/4 of the training corpus.</figcaption>
         </figure>
         <figure class="panel">
-          <h3>More tokens per round</h3>
-          <p class="panel-lede">21% more than DSpine, the fastest baseline.</p>
+          <h3>21% more tokens per round</h3>
           <div class="yield" id="yield"></div>
-          <figcaption>Qwen3-8B, H200, greedy. Mean of 11 benchmarks.</figcaption>
+          <figcaption>Qwen3-8B, H200, greedy.</figcaption>
         </figure>
       </div>
     </div>
@@ -150,8 +142,8 @@
   <section class="results" id="results">
     <div class="container">
       <div class="section-head">
-        <h2><span id="mainHead">4.7×</span> on Qwen3.8-27B</h2>
-        <p class="section-lede" id="mainLede">Mean speedup over 11 benchmarks against autoregressive decoding. Greedy, GB300, batch size 1.</p>
+        <h2><span id="mainHead">4.31×</span> on Qwen3.8-27B</h2>
+        <p class="section-lede" id="mainLede">Mean of 11 benchmarks, greedy, GB300, batch size 1.</p>
       </div>
       <div class="result-controls main-controls" id="mainControls"></div>
       <div class="panel">
@@ -162,32 +154,39 @@
         </details>
       </div>
 
-      <div class="sub"><h3>Three models, three GPUs</h3><div class="result-controls" id="gridControls"></div></div>
-      <div class="panel">
-        <div class="table-scroll"><table class="grid3" id="grid3"></table></div>
-        <p class="fig-cap">JumpSpec mean speedup over 11 benchmarks, batch size 1. Red marks the fastest of all methods.</p>
-      </div>
-
-      <div class="sub"><h3>Qwen3-8B by category</h3><div class="result-controls" id="subControls"></div></div>
+      <div class="sub"><h3>Across models and tasks</h3><div class="result-controls" id="subControls"></div></div>
       <div class="panel">
         <div class="bars" id="bars" role="list"></div>
-        <p class="fig-cap" id="resLede"></p>
+        <p class="fig-cap">H200, batch size 1. All drafters trained for one epoch on the same corpus.</p>
         <details class="table-view">
           <summary>Show as a table</summary>
           <div class="table-scroll"><table id="resTable"></table></div>
         </details>
       </div>
 
-      <div class="sub"><h3>Larger batches, longer contexts</h3></div>
+      <div class="sub"><h3>Across GPUs</h3><div class="result-controls" id="gridControls"></div></div>
+      <div class="panel">
+        <div class="table-scroll"><table class="grid3" id="grid3"></table></div>
+        <p class="fig-cap">Batch size 1. JumpSpec in red, the fastest baseline below.</p>
+      </div>
+
       <div class="pair">
-        <figure class="panel">
-          <svg id="batchChart" viewBox="0 0 560 350" role="img" aria-label="Speedup against batch size"></svg>
-          <figcaption><strong>Batch size.</strong> Qwen3-4B, H200, greedy. JumpSpec leads up to 8 and at 128. DSpark is marginally ahead at 32 and 64. At 1×, a method no longer beats autoregressive decoding.</figcaption>
+        <figure>
+          <h3>Across batch sizes</h3>
+          <div class="panel"><svg id="batchChart" viewBox="0 0 560 350" role="img" aria-label="Speedup against batch size"></svg>
+          <figcaption>Qwen3-4B, H200, greedy.</figcaption></div>
         </figure>
-        <figure class="panel">
-          <svg id="ctxChart" viewBox="0 0 560 350" role="img" aria-label="Speedup against context length"></svg>
-          <figcaption><strong>Context length.</strong> Qwen3-8B, H200, greedy, batch size 1. JumpSpec leads at every length.</figcaption>
+        <figure>
+          <h3>Across context lengths</h3>
+          <div class="panel"><svg id="ctxChart" viewBox="0 0 560 350" role="img" aria-label="Speedup against context length"></svg>
+          <figcaption>Qwen3-8B, H200, greedy, batch size 1.</figcaption></div>
         </figure>
+      </div>
+
+      <div class="sub"><h3>With longer training</h3></div>
+      <div class="panel">
+        <div class="table-scroll"><table id="epochTable"></table></div>
+        <p class="fig-cap">Qwen3-4B, three epochs, GB300, batch size 1.</p>
       </div>
     </div>
   </section>
@@ -196,7 +195,7 @@
     <div class="container">
       <div class="section-head">
         <h2>Run it yourself</h2>
-        <p class="section-lede">Drafters for Qwen3.8-27B and Qwen3-4B come with the release. <br class="wide">Qwen3-8B and Llama-3.2-3B will follow.</p>
+        <p class="section-lede">Drafters for Qwen3.8-27B and Qwen3-4B come with the release.</p>
       </div>
       <div class="cards">
         <div class="card">
@@ -214,7 +213,7 @@
         <a class="card" href="https://github.com/ms-choi-126/JumpSpec">
           <span class="card-ic"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg></span>
           <h3>Code</h3>
-          <p>Training code and the SGLang integration.</p>
+          <p>Training, SGLang and vLLM.</p>
           <span class="card-link on">View on GitHub</span>
         </a>
       </div>
@@ -248,10 +247,6 @@
   <div class="container">
     <div class="footer-cols">
       <div>
-        <h4>About</h4>
-        <p>JumpSpec is a research project by FuriosaAI. It drafts with the last half of a frozen language model.</p>
-      </div>
-      <div>
         <h4>Quick links</h4>
         <a href="https://github.com/ms-choi-126/JumpSpec">GitHub repository</a>
         <a href="#demo">Demo</a>
@@ -265,7 +260,7 @@
         <a href="https://furiosa.ai">furiosa.ai</a>
       </div>
     </div>
-    <p class="legal">© 2026 The JumpSpec authors. All rights reserved. No text, figure, result or code may be copied, used or redistributed without written permission. <a href="https://github.com/ms-choi-126/JumpSpec/blob/main/LICENSE">License notice</a></p>
+    <p class="legal">© 2026 The JumpSpec authors. All rights reserved. No use or redistribution without written permission. <a href="https://github.com/ms-choi-126/JumpSpec/blob/main/LICENSE">License notice</a></p>
   </div>
 </footer>
 
