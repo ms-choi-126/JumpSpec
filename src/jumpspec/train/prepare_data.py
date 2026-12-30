@@ -813,6 +813,9 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
         selection = f"uniform sample without replacement of {cfg.train_rows} rows (seed {cfg.seed})"
     else:
         train_idx, selection = pool_idx, "all kept rows outside heldout"
+    if not len(train_idx):
+        raise SystemExit(f"REFUSING: all {len(held_idx)} rows went to the held-out split: use more prompts or a smaller "
+                         f"--heldout-rows")
     train_idx = train_idx[rng.permutation(len(train_idx))]
     held_idx = held_idx[rng.permutation(len(held_idx))]
     assert not (set(sids[train_idx].tolist()) & set(sids[held_idx].tolist())), "source_id in both splits"

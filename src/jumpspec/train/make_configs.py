@@ -71,6 +71,9 @@ def main(argv=None) -> int:
             print(f"WARNING: target {a.target_snapshot} NOT checked against the pins (--target-check name): smoke.json "
                   f"only; the trainer refuses a full run on it unless it passes the pin check", file=sys.stderr)
     smoke_only = bool(man and man.get("smoke_only"))
+    if not smoke_only and E <= cfg["warmup_steps"]:
+        raise SystemExit(f"an epoch has {E} steps, but the warmup alone takes {cfg['warmup_steps']}: the corpus needs "
+                         f"more than {(cfg['warmup_steps'] + 1) * cfg['seqs_per_step'] - 1} usable rows")
     if smoke_only:
         print(f"WARNING: {PROV.manifest_path(full)} is a SMOKE-ONLY corpus: the trainer refuses a full run on it",
               file=sys.stderr)
@@ -91,9 +94,11 @@ def main(argv=None) -> int:
     rest = f"epoch2_{a.epochs}"
     cont = None if smoke_only else dict(epochs_config(e1, E, epochs=a.epochs, schedule=a.epoch_schedule),
                                         name=cfg["name"] + "_" + rest)
+    # a SMOKE-ONLY corpus gets no epoch configs (the trainer would refuse them)
     todo = [("smoke", smoke)] if smoke_only else [("smoke", smoke), ("epoch1", e1), (rest, cont)]
-    for name, c in todo:              # a SMOKE-ONLY corpus gets no epoch configs (the trainer would refuse them)
+    for _, c in todo:
         validate(c)
+    for name, c in todo:
         (out / f"{name}.json").write_text(json.dumps(c, indent=1) + "\n")
     print(json.dumps({"steps_per_epoch": E, "lr": cfg["lr"],
                       "r_lc_lr": cfg["r_lc_lr"], "out": str(out),

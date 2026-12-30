@@ -37,7 +37,7 @@ sha256 of the original files (site-packages/sglang/..., sglang 0.5.18):
   kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py  b6c85121c6b2c04a14691db04e808ed173da772c8d9b3f6a12d6ce5b01987472
 
 The sha256 of the vendored copies is computed at import time by jumpspec.model.gdn_triton.kernel_versions()
-and written into every bench result.
+and written into the training manifest.
 
 ----------------------------------------------------------------------------------------------------
 MIT License (flash-linear-attention)

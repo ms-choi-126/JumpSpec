@@ -89,3 +89,15 @@ def test_one_run_per_directory(sh):
     code, text = step("smoke")
     held.close()
     assert code != 0 and "another trainer is running" in text
+
+
+def test_lock_that_does_not_hold(tmp_path, monkeypatch):
+    """On another node the lock may succeed although a trainer runs: a fresh log refuses, an old one does not."""
+    lock_run(tmp_path).close()
+    (tmp_path / "metrics.jsonl").write_text("{}\n")
+    lock_run(tmp_path).close()                      # the same host: the lock is enough
+    (tmp_path / ".lock").write_text("another-node")
+    with pytest.raises(FileExistsError, match="another-node wrote"):
+        lock_run(tmp_path)
+    os.utime(tmp_path / "metrics.jsonl", (0, 0))
+    lock_run(tmp_path).close()

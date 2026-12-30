@@ -20,7 +20,7 @@ output distribution stays the same.
 
 - **Fast on Qwen3.8-27B.** 4.7× the speed of autoregressive decoding, against 3.86× for DSpine, the fastest baseline (+22%).
 - **Fast across models.** 3.86–4.97× the speed of autoregressive decoding over 11 benchmarks, and the fastest method in
-  all nine pairings of three smaller models and three GPUs.
+  all nine pairings of three smaller models and three GPUs with greedy decoding.
 - **More tokens per round.** 21% more than the fastest baseline on Qwen3-8B.
 - **Cheap to draft.** Starting from the middle takes 46% less forward time than drafting through all layers of Qwen3-4B.
 
@@ -59,8 +59,8 @@ Against each baseline on Qwen3-8B and one H200. All trained drafters use the sam
 | SoloSpec | 3.34× | 3.00× | 2.22× | 2.85× | 2.85× | 6.71 |
 | EAGLE-3 | 3.25× | 2.80× | 1.94× | 2.63× | 2.66× | 5.27 |
 
-Sampling, larger batches and longer contexts are on the [project page](https://ms-choi-126.github.io/JumpSpec/#results).
-The Qwen3.8-27B table will be added here with the release.
+Qwen3.8-27B, sampling, larger batches and longer contexts are on the
+[project page](https://ms-choi-126.github.io/JumpSpec/#results).
 
 ## Drafters
 
@@ -73,20 +73,20 @@ The Qwen3.8-27B table will be added here with the release.
 
 ## Serve with SGLang
 
-The integration is a patch on SGLang commit `66c73aed`. It runs in bfloat16 and has passed
-CPU checks. It has not been tested on a GPU yet, and the results above come from our research engine.
+The integration is a patch on SGLang commit `66c73aed`. One command installs the patched SGLang, serves the target with
+and without the adapter, and checks that the greedy output is the target's own:
 
 ```bash
 git clone https://github.com/ms-choi-126/JumpSpec.git
-git clone https://github.com/sgl-project/sglang.git
-cd sglang
-git checkout 66c73aed
-git apply ../JumpSpec/sglang/jumpspec.patch
+cd JumpSpec
+bash sglang/check.sh --adapter ADAPTER_DIR --model Qwen/Qwen3.8-27B
 ```
 
-Install SGLang from this checkout, then start the server:
+It needs git, [uv](https://docs.astral.sh/uv/) and one NVIDIA GPU, and prints the speedup and the tokens per round. To
+start a server from the same installation:
 
 ```bash
+source sglang-jumpspec/.venv/bin/activate
 python -m sglang.launch_server \
   --model-path Qwen/Qwen3.8-27B \
   --speculative-algorithm JUMPSPEC \
@@ -94,7 +94,8 @@ python -m sglang.launch_server \
 ```
 
 The adapter sets the first draft layer and the block size. For now, the server needs one GPU per replica and an
-unquantized bfloat16 target.
+unquantized bfloat16 target. The integration drafts in bfloat16 and is slower than the results above, which come from
+our research engine with quantized draft weights.
 
 ## Train your own
 
@@ -113,7 +114,7 @@ pytest              # CPU, with a small random model
 | `src/jumpspec/model/` | Target model, draft pass and refinement head |
 | `src/jumpspec/train/` | Corpus, loss, trainer and export |
 | `train.sh` | Training commands |
-| `sglang/jumpspec.patch` | SGLang integration |
+| `sglang/` | SGLang integration and its check |
 | `docs/` | Project page |
 | `tests/` | Tests of the training code |
 
@@ -131,7 +132,7 @@ license, see [LICENSE](LICENSE).
 
 ## Acknowledgements
 
-The refinement head is adapted from DSpine's training code in
+The refinement head is adapted from [DSpine](https://github.com/Tencent/DSpine) and its training code in
 [SpecForge](https://github.com/sgl-project/SpecForge). The Gated DeltaNet kernels come from
 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) through
 [SGLang](https://github.com/sgl-project/sglang), see [the third-party notices](THIRD_PARTY_NOTICES.md).

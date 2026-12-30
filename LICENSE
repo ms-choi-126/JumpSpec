@@ -45,8 +45,9 @@ be reviewed before the release. No license is granted.
    - src/jumpspec/model/rlc.py adapts the refinement head of DSpine from SpecForge,
      which is licensed under the MIT License. See THIRD_PARTY_NOTICES.md.
    - sglang/jumpspec.patch contains and changes parts of SGLang, which is
-     licensed under the Apache License, Version 2.0. Those parts stay under that
-     license.
+     licensed under the Apache License, Version 2.0. Its refinement head adapts
+     code from DSpine, Copyright (C) 2026 Tencent, under the same license. Those
+     parts stay under that license. See THIRD_PARTY_NOTICES.md.
 
    Product names, model names and logos belong to their owners.
 

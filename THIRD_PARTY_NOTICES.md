@@ -39,3 +39,10 @@ the list of changes are in [NOTICE](src/jumpspec/model/fla/NOTICE).
 
 `sglang/jumpspec.patch` contains and changes parts of [SGLang](https://github.com/sgl-project/sglang), licensed under the
 [Apache License, Version 2.0](src/jumpspec/model/fla/LICENSE-APACHE-2.0).
+
+## DSpine
+
+The refinement head in `sglang/jumpspec.patch` (`speculative/jumpspec_head.py`) adapts the gated transition and its
+scoring from [DSpine](https://github.com/Tencent/DSpine), Copyright (C) 2026 Tencent, licensed under the Apache License,
+Version 2.0. Changes: the head runs once on the target's own final hidden states, and the token codes come from the
+target's LM head. The license text is in `src/jumpspec/model/fla/LICENSE-APACHE-2.0`.

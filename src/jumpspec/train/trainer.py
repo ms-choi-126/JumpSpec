@@ -47,6 +47,7 @@ import ctypes
 import fcntl
 import os
 import signal
+import socket
 import sys
 
 
@@ -128,7 +129,7 @@ SCHEDULE_KEYS = ("steps", "lr_restart", "epoch_schedule", "checkpoint_steps", "c
                  "print_every", "r_lc_lr", "guard") + SPEED_KEYS
 EPOCH_SCHEDULES = ("restart", "continual")     # the first is the default
 CONTINUAL_PEAK = 3e-5
-DEFAULT_EPOCHS = 3            # epochs2_4.json trains to 3E by default; 4 (4E) by config (make_configs --epochs 4)
+DEFAULT_EPOCHS = 3            # epoch2_3.json trains to 3E by default; 4 (4E) by config (make_configs --epochs 4)
 MAX_EPOCHS = 4
 RESUME_KEYS = ("ckpt_every", "keep_last", "eval_every", "print_every", "guard") + SPEED_KEYS   # may change on a plain resume too
 DTYPES = {"bfloat16": torch.bfloat16, "float32": torch.float32, "float64": torch.float64}
@@ -609,7 +610,7 @@ def save_checkpoint(out: Path, step: int, model: JumpSpec, masters: Masters, opt
     tmp.mkdir(parents=True, exist_ok=True)
     if layout is not None:          # the world record (one segment per start / resume), inside the atomic rename
         (tmp / "world.json").write_text(json.dumps(world_record(layout), indent=1))
-    # the export reads its provenance from adapters.pt (an epochs2_4 dir has no manifest.json of its own)
+    # the export reads its provenance from adapters.pt (an epoch2_3 dir has no manifest.json of its own)
     save_adapters(model, tmp / "adapters.pt", extra={"config": cfg, "step": step, "corpus_manifest_sha256": corpus_sha256,
                                                      "run": run_record})
     torch.save({"step": step, "config": cfg, "masters": masters.state_dict(), "optimizer": opt.state_dict(),
@@ -1153,16 +1154,31 @@ def peak_probe(model, masters, shards, cfg, sc, drv_state, drv_state_hc, device,
 
 
 
+LOG_QUIET_S = 600          # longer than one step or the compilation at the start
+
+
 def lock_run(out: Path):
-    """Refuses a second trainer on the same output directory. The lock ends with the process."""
+    """Refuses a second trainer on the same output directory. The lock ends with the process. Where the lock may not
+    hold (another node, a file system without locks), a log written in the last LOG_QUIET_S seconds counts as one."""
     out.mkdir(parents=True, exist_ok=True)
-    handle = open(out / ".lock", "w")
+    handle, locked = open(out / ".lock", "a+"), True
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise FileExistsError(f"another trainer is running on {out}") from None
     except OSError as e:                # a file system without locks
+        locked = False
         print(f"WARNING: {out} cannot be locked ({e}): do not start a second run on it", file=sys.stderr)
+    handle.seek(0)
+    last_host, host, metrics = handle.read().strip(), socket.gethostname(), out / "metrics.jsonl"
+    if last_host and not (locked and last_host == host) and metrics.exists():
+        quiet = time.time() - metrics.stat().st_mtime
+        if quiet < LOG_QUIET_S:
+            raise FileExistsError(f"a trainer on {last_host} wrote to {metrics} {quiet:.0f} s ago. If it has stopped, "
+                                  f"start again in {LOG_QUIET_S - quiet:.0f} s")
+    handle.truncate(0)
+    handle.write(host)
+    handle.flush()
     return handle
 
 

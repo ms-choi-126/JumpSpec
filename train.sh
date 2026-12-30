@@ -8,7 +8,7 @@
 #   RUN=<output dir> bash train.sh export                                               # RUN/adapter
 #
 # NPROC          GPUs per node (default: all visible ones). The number of GPUs must divide 32.
-# NNODES, NODE_RANK, RDZV_ENDPOINT   more than one node: run the same command on every node, RUN on a shared disk.
+# NNODES, NODE_RANK, RDZV_ENDPOINT   more than one node: run the same command on every node, RUN on a shared disk. Rank 0 prints the log.
 # JUMPSPEC_SPEED on (default): compiled layers and larger chunks. nocompile or off if torch.compile fails.
 #
 # Run the same command again after an interruption. It continues from the last checkpoint, or from the start if there

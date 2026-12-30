@@ -10,7 +10,7 @@ pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0
 pip install -e .
 ```
 
-The recipe was run with torch 2.13.0 (CUDA 13.0) and Triton 3.7.1. Other versions start with a warning.
+This needs Python 3.12 or later. The recipe was run with torch 2.13.0 (CUDA 13.0) and Triton 3.7.1. Other versions start with a warning.
 The kernels for Gated DeltaNet are included, so SGLang is not needed for training.
 
 ## 1. Build the corpus
@@ -39,8 +39,9 @@ python -m jumpspec.train.prepare_data --out prepared --snapshot $SNAP --extra-ge
 python -m jumpspec.train.corpus600k prepared --out DATA
 ```
 
-The last step stops below 590,000 rows. Set `--min-rows` for a smaller corpus. The description at the top of each file
-gives every rule.
+An interrupted `generate` continues with `--resume`. The last step stops below 590,000 rows. For a smaller corpus set
+`--min-rows`, and `--heldout-rows` in `prepare_data` (2,000 by default). Training needs more than 6,431 rows, because
+the learning rate warms up over 200 steps. The description at the top of each file gives every rule.
 
 ## 2. Train
 

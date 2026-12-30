@@ -57,8 +57,8 @@ import sys
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from jumpspec.train.prepare_data import (MODEL_ID, POOL_REVISION, REVISION, TOKENIZER_SHA256, prompt_hash,
-                                       qwen38_prompt_reference, sha256_file)
+from jumpspec.train.prepare_data import (EXTRA_PREFIXES, MODEL_ID, OWN_CATEGORIES, POOL_REVISION, REVISION,
+                                       TOKENIZER_SHA256, prompt_hash, qwen38_prompt_reference, sha256_file)
 
 THINK_END = "</think>"
 POOL_ENGINE = {"vllm": "0.29.0", "torch": "2.13.0", "transformers": "5.17.0", "tokenizers": "0.23.2"}
@@ -150,6 +150,7 @@ def plan(prompt_files: Sequence[str], index: dict, out_dir: str, shards: int,
               "skipped_invalid": 0, "skipped_not_listed": 0, "written": 0}
     seen_h: set[str] = set()
     seen_id: set[str] = set()
+    known, uncategorized = tuple(p for p, _, _ in EXTRA_PREFIXES), 0
     try:
         for pf in prompt_files:
             with _open(pf) as fh:
@@ -179,12 +180,17 @@ def plan(prompt_files: Sequence[str], index: dict, out_dir: str, shards: int,
                     seen_h.add(h)
                     seen_id.add(rid)
                     row = {k: v for k, v in r.items() if k != "conversations"}
+                    if r.get("category") not in OWN_CATEGORIES and not rid.startswith(known):
+                        uncategorized += 1
                     row["conversations"] = msgs + [{"role": "assistant", "content": ""}]
                     files[counts["written"] % shards].write(json.dumps(row, ensure_ascii=False) + "\n")
                     counts["written"] += 1
     finally:
         for f in files:
             f.close()
+    if uncategorized and only_ids is None:
+        print(f"WARNING: {uncategorized} prompts have no 'category' of {', '.join(OWN_CATEGORIES)}. prepare_data refuses "
+              f"them unless --nemotron-dir or --codealpaca names their category", file=sys.stderr)
     rec = {"prompt_files": [{"name": Path(p).name, "sha256": sha256_file(p)} for p in prompt_files],
            "pool": index["pool"], "pool_sha256": index["pool_sha256"], "counts": counts,
            "inputs": [{"file": f"in-{k}.jsonl", "sha256": sha256_file(out / f"in-{k}.jsonl")} for k in range(shards)],

@@ -651,10 +651,10 @@ index 00000000..b1a1c471
 +    return torch.cat(tokens, dim=1)
 diff --git a/python/sglang/srt/speculative/jumpspec_model.py b/python/sglang/srt/speculative/jumpspec_model.py
 new file mode 100644
-index 00000000..05b57ee7
+index 00000000..9c181898
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_model.py
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,372 @@
 +"""The JumpSpec draft pass: the target's final layers, started from its own state.
 +
 +``StartStateCapture`` keeps the residual stream entering layer L of every row the
@@ -918,6 +918,7 @@ index 00000000..05b57ee7
 +        checkpoint: JumpSpecCheckpoint,
 +        *,
 +        num_draft_steps: int,
++        uses_mrope: bool,
 +        device: torch.device,
 +        dtype: torch.dtype,
 +    ):
@@ -925,6 +926,8 @@ index 00000000..05b57ee7
 +        config = checkpoint.config
 +        # Not registered: the parameters stay the target's.
 +        object.__setattr__(self, "_target", target)
++        # Graph capture passes mrope_positions to every model, so the batch cannot tell.
++        self._uses_mrope = uses_mrope
 +        self._num_steps = num_draft_steps
 +        self._width = num_draft_steps + 1
 +        body = target.model
@@ -1007,7 +1010,7 @@ index 00000000..05b57ee7
 +        **kwargs,
 +    ) -> LogitsProcessorOutput:
 +        batch_size = input_ids.shape[0] // self._width
-+        if forward_batch.mrope_positions is not None:
++        if self._uses_mrope:
 +            positions = forward_batch.mrope_positions
 +        output = self._run_layers(
 +            self._start_rows(batch_size), positions, forward_batch
@@ -1026,10 +1029,10 @@ index 00000000..05b57ee7
 +        return LogitsProcessorOutput(next_token_logits=logits)
 diff --git a/python/sglang/srt/speculative/jumpspec_worker_v2.py b/python/sglang/srt/speculative/jumpspec_worker_v2.py
 new file mode 100644
-index 00000000..218a8572
+index 00000000..731e8172
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_worker_v2.py
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,358 @@
 +"""JumpSpec worker: draft with the target's final layers, verify with EAGLE's chain verify.
 +
 +One decode round runs two target-shaped forwards over the same KV slots:
@@ -1131,6 +1134,7 @@ index 00000000..218a8572
 +            target,
 +            checkpoint,
 +            num_draft_steps=self.speculative_num_steps,
++            uses_mrope=self.model_runner.model_config.model_is_mrope,
 +            device=self.device,
 +            dtype=self.model_runner.dtype,
 +        )
