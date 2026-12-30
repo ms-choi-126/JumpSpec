@@ -604,7 +604,7 @@ def latest_ckpt(out: Path) -> Path | None:
 
 def save_checkpoint(out: Path, step: int, model: JumpSpec, masters: Masters, opt, data_rng, cfg: dict, device,
                     drv_state: dict, drv_state_hc: dict | None, corpus_sha256: str | None = None,
-                    run_record: dict | None = None, layout: dict | None = None) -> Path:
+                    run_record: dict | None = None, layout: dict | None = None, guard: dict | None = None) -> Path:
     """``layout``: the world size and batch plan of the run that writes it (information: any world size that splits
     the global batch resumes it)."""
     d = out / f"ckpt-{step:08d}"
@@ -621,7 +621,8 @@ def save_checkpoint(out: Path, step: int, model: JumpSpec, masters: Masters, opt
                 "data_rng": data_rng.bit_generator.state, "torch_rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
                 "drv_norm": drv_state, "drv_norm_hc": drv_state_hc, "corpus_sha256": corpus_sha256,
-                **({"layout": layout} if layout is not None else {})}, tmp / "trainer.pt")
+                **({"layout": layout} if layout is not None else {}),
+                **({"guard": guard} if guard is not None else {})}, tmp / "trainer.pt")
     for f in [tmp / "adapters.pt", tmp / "trainer.pt"] + ([tmp / "world.json"] if layout is not None else []) + [tmp]:
         _fsync(f)
     tmp.rename(d)
@@ -689,7 +690,7 @@ def load_trainer_state(path: Path, cfg: dict, masters: Masters, opt, data_rng, d
     torch.set_rng_state(state["torch_rng"])
     if state["cuda_rng"] is not None and device.type == "cuda":
         torch.cuda.set_rng_state(state["cuda_rng"], device)
-    return int(state["step"]), state["drv_norm"], state["drv_norm_hc"], state.get("layout")
+    return int(state["step"]), state["drv_norm"], state["drv_norm_hc"], state.get("layout"), state.get("guard")
 
 
 # --------------------------------------------------------------------------------------------------
@@ -813,8 +814,6 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
     guard = GUARD.Guard(cfg["guard"], cfg["grad_clip"]) if cfg.get("guard") else None
     with rank_local("reading the guard record", on, device):
         guard_rec = GUARD.load(out, src) if guard is not None else {"lr_scale": 1.0, "rollbacks": []}
-        if lead and guard_rec["rollbacks"] and not (out / GUARD.FILE).exists():
-            GUARD.save(out, guard_rec)          # from the epoch before: a resume of this one reads only OUT
     # every rank must start the same run: same source, config, plan, stop settings (a per-node mismatch would leave
     # ranks in different collectives later)
     start_key = json.dumps({"resume": bool(resume), "src": str(src), "cfg": cfg, "stop_after": stop_after,
@@ -829,6 +828,7 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         corpus_man = PROV.corpus_manifest(cfg)              # refused unless corpus600k wrote it
         if corpus_man is not None and corpus_man.get("smoke_only") and not cfg["smoke"]:
             raise ValueError(f"{PROV.manifest_path(cfg)} is a SMOKE-ONLY corpus: only a smoke config may train on it")
+        PROV.verify_corpus(cfg, ids=False)                  # changed since make_configs checked every file?
         corpus_sha = PROV.corpus_sha256(cfg)
         tok_rec = PROV.tokenizer_check(cfg)
         if corpus_man is not None and cfg["corpus_manifest_sha256"] != corpus_sha:
@@ -859,22 +859,32 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
             dist.broadcast(model.r_lc.codes, 0)
     data_rng = np.random.default_rng(cfg["seed"])
     drv_state, drv_state_hc = DRV.initial_norm_state(), DRV.initial_norm_state()
-    start, hc_saved, saved_layout = 0, None, None
+    start, hc_saved, saved_layout, guard_seen = 0, None, None, None
     with rank_local("loading the checkpoint" if src is not None else "writing the run manifest", on, device):
         if src is not None:
-            start, drv_state, hc_saved, saved_layout = load_trainer_state(
+            start, drv_state, hc_saved, saved_layout, guard_seen = load_trainer_state(
                 Path(src), cfg, masters, opt, data_rng, device, continuing=not resume, corpus_sha256=corpus_sha)
+            # now that this start is accepted: a resume of the next epoch reads only OUT
+            if lead and guard_rec["rollbacks"] and not (out / GUARD.FILE).exists():
+                GUARD.save(out, guard_rec)
         elif lead:
             if prior_run:
                 if any(out.glob("*ckpt-*[0-9]")):
                     raise FileExistsError(f"{out} already holds a run; pass --resume or a new --out")
                 log.write({"event": "restart", "step": 0, "reason": "the earlier start saved no checkpoint"})
+            if (out / GUARD.FILE).exists():         # of an earlier start: this run is new
+                GUARD.save(out, guard_rec)
             (out / "manifest.json").write_text(json.dumps({
                 "config": cfg, "argv": sys.argv, "world_size": world, "layout": layout, "torch": torch.__version__,
                 "device": str(device),
                 "usable_rows": len(order), "steps_per_epoch": len(order) // S, "trainable_tensors": len(masters.names),
                 "trainable_parameters": int(sum(m.numel() for m in masters.tensors)),
                 "corpus_manifest_sha256": corpus_sha, "run": run_rec}, indent=1))
+    if guard is not None and resume and guard_seen is not None:
+        guard.restore(guard_seen)
+        back = guard_rec["rollbacks"][-1] if guard_rec["rollbacks"] else {}
+        if back.get("to_step") == start and "best" in back:      # stopped right after a rollback to this checkpoint
+            guard.restore({"best": back["best"], "loss": [], "gnorm": []})
     if src is not None:
         if hc_saved is not None:
             drv_state_hc = hc_saved
@@ -1026,7 +1036,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
             if lead:
                 try:
                     save_checkpoint(out, step, model, masters, opt, data_rng, cfg, device, drv_state,
-                                    drv_state_hc if cfg["hc_forks"] else None, corpus_sha, run_rec, layout)
+                                    drv_state_hc if cfg["hc_forks"] else None, corpus_sha, run_rec, layout,
+                                    guard.state() if guard is not None else None)
                     gone = prune_checkpoints(out, cfg)
                     if gone:
                         log.write({"event": "pruned", "step": step, "removed": gone})
@@ -1049,7 +1060,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                     try:
                         if not saved and cfg["save_checkpoints"]:
                             save_checkpoint(out, step, model, masters, opt, data_rng, cfg, device, drv_state,
-                                            drv_state_hc if cfg["hc_forks"] else None, corpus_sha, run_rec, layout)
+                                            drv_state_hc if cfg["hc_forks"] else None, corpus_sha, run_rec, layout,
+                                            guard.state() if guard is not None else None)
                         try:                 # removed after it was read: still a stop request
                             Path(stop_file).rename(Path(f"{stop_file}.done-{step:08d}"))
                         except FileNotFoundError:
@@ -1097,12 +1109,13 @@ def roll_back(alarm: str, step: int, out: Path, before: Path | None, cfg: dict, 
     if ck is None:
         raise RuntimeError(f"step {step}: DIVERGED ({alarm}) before the first checkpoint: start again with a lower lr")
     masters.zero_grad()
-    at, drv, hc, _ = load_trainer_state(ck, cfg, masters, opt, data_rng, device, continuing=not own,
+    at, drv, hc, *_ = load_trainer_state(ck, cfg, masters, opt, data_rng, device, continuing=not own,
                                         corpus_sha256=corpus_sha)
     if not (same_on_all_ranks(rng_text(data_rng), on, device) and replicas_agree(masters, on)):
         raise RuntimeError(f"{ck}: the ranks loaded different states (data RNG or masters)")
     rec["lr_scale"] *= rule["lr_factor"]
-    rec["rollbacks"].append({"alarm_step": step, "reason": alarm, "to_step": at, "lr_scale": rec["lr_scale"]})
+    rec["rollbacks"].append({"alarm_step": step, "reason": alarm, "to_step": at, "lr_scale": rec["lr_scale"],
+                             **({"best": guard.best} if math.isfinite(guard.best) else {})})
     guard.reset()
     err, moved = None, []
     if lead:

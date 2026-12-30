@@ -557,6 +557,18 @@ index 0000000..89191e8
 +        vllm_config=vllm_config,
 +        device=DEVICE,
 +    )
+diff --git a/tests/v1/core/test_aux_objects.py b/tests/v1/core/test_aux_objects.py
+index 7700f1e..69a4481 100644
+--- a/tests/v1/core/test_aux_objects.py
++++ b/tests/v1/core/test_aux_objects.py
+@@ -854,6 +854,7 @@ def test_engine_core_checks_and_salts_object_requests(
+             enable_return_routed_experts=enabled, object_key_prefix=key_prefix
+         ),
+         lora_config=None,
++        speculative_config=None,
+         watermark_config=None,
+     )
+     core.mm_receiver_cache = None
 diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
 index 1e7f0e9..e0695f9 100644
 --- a/tests/v1/core/test_scheduler.py
@@ -605,10 +617,10 @@ index 1e7f0e9..e0695f9 100644
      rejectable drafts: a first-decode-step request must keep its 1-token span
 diff --git a/tests/v1/spec_decode/test_jumpspec.py b/tests/v1/spec_decode/test_jumpspec.py
 new file mode 100644
-index 0000000..51f38b5
+index 0000000..e6fbf68
 --- /dev/null
 +++ b/tests/v1/spec_decode/test_jumpspec.py
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,669 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""JumpSpec's adapter format, launch checks and refinement head, and end-to-end
@@ -634,6 +646,7 @@ index 0000000..51f38b5
 +    LoRAConfig,
 +    OffloadConfig,
 +    ParallelConfig,
++    SchedulerConfig,
 +    SpeculativeConfig,
 +    VllmConfig,
 +    set_current_vllm_config,
@@ -791,6 +804,7 @@ index 0000000..51f38b5
 +_UBATCHING = {"ubatch_size": 2, "all2all_backend": "nixl_ep"}
 +_KV_TRANSFER = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_both")
 +_CPU_OFFLOAD = OffloadConfig(uva={"cpu_offload_gb": 1})
++_SMALL_STEPS = SchedulerConfig.default_factory(max_num_scheduled_tokens=4)
 +
 +
 +@pytest.mark.parametrize(
@@ -810,6 +824,7 @@ index 0000000..51f38b5
 +        (True, {"block": 16}, "at most 15"),
 +        (False, {"block": 16}, None),
 +        (False, {"lora_config": LoRAConfig()}, "--enable-lora"),
++        (False, {"scheduler_config": _SMALL_STEPS}, "--max-num-scheduled-tokens"),
 +        (False, {"kv_transfer_config": _KV_TRANSFER}, "--kv-transfer-config"),
 +        (False, {"offload_config": _CPU_OFFLOAD}, "--cpu-offload-gb"),
 +    ],
@@ -1982,33 +1997,35 @@ index 85a442a..c9a80fa 100644
                      if num_new_tokens == 0:
                          # The request cannot be scheduled. Release any encoder
                          # cache hits pinned before num_new_tokens dropped to 0,
-diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index 052b3b9..f3366a4 100644
---- a/vllm/v1/engine/async_llm.py
-+++ b/vllm/v1/engine/async_llm.py
-@@ -753,6 +753,16 @@ class AsyncLLM(EngineClient):
-                 "Resumable requests are not supported for encoder-only or "
-                 "diffusion models."
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index c7c531a..f216db7 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1318,6 +1318,18 @@ class EngineCore:
              )
-+        spec_config = self.vllm_config.speculative_config
-+        if (
-+            spec_config is not None
-+            and spec_config.method == "jumpspec"
-+            and self.model_config.is_hybrid
-+        ):
-+            # The next chunk would read the recurrent state of an earlier token.
-+            raise VLLMValidationError(
-+                "Input streaming is not supported with JumpSpec on hybrid models."
-+            )
  
-     @staticmethod
-     def _validate_streaming_input_sampling_params(
+         # The sender cache has already been updated, even for rejected requests.
++        if request.resumable:
++            spec_config = self.vllm_config.speculative_config
++            if (
++                spec_config is not None
++                and spec_config.method == "jumpspec"
++                and self.vllm_config.model_config.is_hybrid
++            ):
++                # The next chunk would read the recurrent state of an earlier token.
++                raise VLLMValidationError(
++                    "Input streaming is not supported with JumpSpec on hybrid models."
++                )
++
+         if (pooling_params := request.pooling_params) is not None:
+             supported_pooling_tasks = [
+                 task for task in self.get_supported_tasks() if task in POOLING_TASKS
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py
 new file mode 100644
 index 0000000..e69de29
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
 new file mode 100644
-index 0000000..42741d2
+index 0000000..d7abb86
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
 @@ -0,0 +1,177 @@
@@ -2170,7 +2187,7 @@ index 0000000..42741d2
 +    lora = {}
 +    for name in sorted(tensors):
 +        # One spelling per layer, so that no two names give the same projection.
-+        match = re.fullmatch(r"(layers\.(0|[1-9]\d*)\.(.+))\.lora_a", name)
++        match = re.fullmatch(r"(layers\.(0|[1-9][0-9]*)\.(.+))\.lora_a", name)
 +        if match is None:
 +            continue
 +        prefix, layer_id, module = match[1], int(match[2]), match[3]
@@ -2191,10 +2208,10 @@ index 0000000..42741d2
 +    )
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py
 new file mode 100644
-index 0000000..82aa710
+index 0000000..17bea76
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,252 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import copy
@@ -2337,6 +2354,16 @@ index 0000000..82aa710
 +        spec_config = vllm_config.speculative_config
 +        assert spec_config is not None
 +        is_hybrid = model_config.is_hybrid
++        scheduler_config = vllm_config.scheduler_config
++        # A request with one token left is scheduled with a row per draft, so a
++        # smaller budget would leave it waiting forever.
++        step_budget = min(
++            scheduler_config.max_num_scheduled_tokens
++            or scheduler_config.max_num_batched_tokens,
++            scheduler_config.max_num_batched_tokens
++            - spec_config.max_num_new_slots_for_drafting,
++        )
++        min_budget = 1 + spec_config.num_speculative_tokens
 +        checks = [
 +            (not current_platform.is_cuda(), "run on a CUDA device"),
 +            (
@@ -2372,6 +2399,13 @@ index 0000000..82aa710
 +                (
 +                    "use one GPU: set the tensor, pipeline, data and context parallel "
 +                    "sizes to 1"
++                ),
++            ),
++            (
++                step_budget < min_budget,
++                (
++                    "raise --max-num-scheduled-tokens and --max-num-batched-tokens to "
++                    f"allow {min_budget} tokens per step (got {step_budget})"
 +                ),
 +            ),
 +            (parallel_config.use_ubatching, "remove --enable-dbo and --ubatch-size"),

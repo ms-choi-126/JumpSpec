@@ -2,11 +2,14 @@
 
     python integrations/sglang/check.py --adapter RUN/adapter [--model Qwen/Qwen3.8-27B] [--gpu 0]
 
-Starts one SGLang server after the other on one GPU, sends the same requests to both, and prints PASS, FAIL or
-UNDECIDED (the target disagrees with itself too much to judge).
-Every request must finish at its length or at a stop token. The target alone then scores every token of every greedy
-answer: each must be the target's best token given the text before it, up to a near tie. The answers are also
-compared token by token. Sampled requests are only checked for finishing, not for their distribution. The speed is
+Starts one SGLang server after the other on one GPU, sends the same requests to both, and prints one of
+    PASS_EXACT             every greedy answer is the same, token by token
+    PASS_WITHIN_TOLERANCE  some differ, and every token is the target's best one or within TIE of it (see below)
+    UNDECIDED              the target alone is above the limits too, or no answer was long enough to use the drafter
+    FAIL
+and exits with 0, 0, 2 or 1.
+Every request must finish at its length or at its first stop token. The target alone then scores every token of every
+greedy answer given the text before it. Sampled requests are only checked for finishing, not for their distribution. The speed is
 that of whole requests, prefill included.
 """
 
@@ -126,6 +129,10 @@ def drafted(answer):
     return answer["meta"].get("spec_verify_ct", 0) - answer["meta"].get("spec_target_only_ct", 0)
 
 
+def per_round(ids, rounds):
+    return f"{len(ids) / rounds:.2f}" if rounds else "n/a"
+
+
 def unfinished(answer, stops, spec=False):
     """Why an answer is not a complete one, or an empty string."""
     ids, reason = answer["ids"], answer["meta"]["finish_reason"] or {}
@@ -137,6 +144,8 @@ def unfinished(answer, stops, spec=False):
         return "stopped without a stop token"
     if reason.get("type") not in ("length", "stop"):
         return f"finish reason {reason.get('type')}"
+    if any(t in stops for t in ids[:-1]):
+        return "went on after a stop token"
     return "the drafter never ran" if spec and len(ids) > 1 and drafted(answer) < 1 else ""
 
 
@@ -197,7 +206,7 @@ def main():
             worst = max(worst, gap)
         rounds = b["meta"].get("spec_verify_ct", 0)
         speed = (len(b["ids"]) * a["seconds"]) / max(len(a["ids"]) * b["seconds"], 1e-9)
-        print(f"{i + 1:>6}  alone: {texts[0]:<18} in a batch: {texts[1]:<18} {len(b['ids']) / max(rounds, 1):>9.2f}  {speed:>7.2f}x")
+        print(f"{i + 1:>6}  alone: {texts[0]:<18} in a batch: {texts[1]:<18} {per_round(b['ids'], rounds):>9}  {speed:>7.2f}x")
     for name, r, kinds in (("target alone", ar, ("one", "batch", "sampled")), ("JumpSpec, sampled", js, ("sampled",))):
         for kind in kinds:
             for i, x in enumerate(r[kind]):
@@ -215,17 +224,21 @@ def main():
     rate = {name: sum(len(x["ids"]) for x in r["one"]) / max(sum(x["seconds"] for x in r["one"]), 1e-9)
             for name, r in (("target", ar), ("jumpspec", js))}
     rounds = sum(x["meta"].get("spec_verify_ct", 0) for x in js["one"])
+    ran = any(drafted(x) > 0 for kind in ("one", "batch") for x in js[kind])
     print(f"target alone {rate['target']:.0f} tokens/s, JumpSpec {rate['jumpspec']:.0f} tokens/s, "
-          f"{rate['jumpspec'] / max(rate['target'], 1e-9):.2f}x, {sum(len(x['ids']) for x in js['one']) / max(rounds, 1):.2f} tokens per round")
+          f"{rate['jumpspec'] / max(rate['target'], 1e-9):.2f}x, {per_round([t for x in js['one'] for t in x['ids']], rounds)} tokens per round")
     if bad:
         print("FAIL")
-    elif own > TIE or share["ar"] > SHARE:
-        print("UNDECIDED: the target's own answers are above the limit too")
-    elif same < 2 * len(prompts):
-        print("PASS, with differences within rounding error")
-    else:
-        print("PASS, every greedy answer is the same")
-    return 1 if bad else 2 if own > TIE or share["ar"] > SHARE else 0
+        return 1
+    if own > TIE or share["ar"] > SHARE:
+        print("UNDECIDED: the target's own answers are above the limits too")
+        return 2
+    if not ran:
+        print("UNDECIDED: no greedy answer was long enough to use the drafter")
+        return 2
+    exact = same == 2 * len(prompts)
+    print("PASS_EXACT" if exact else f"PASS_WITHIN_TOLERANCE: {2 * len(prompts) - same} of {2 * len(prompts)} greedy answers differ")
+    return 0
 
 
 if __name__ == "__main__":

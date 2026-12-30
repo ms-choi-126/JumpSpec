@@ -9,7 +9,8 @@ An alarm is one of (every rank sees the same all-reduced numbers, so every rank 
 
 On an alarm the trainer reloads the newest checkpoint at least 2 x ``window`` steps old (soon after a rollback, with
 nothing older: the same one again) with its weights, optimizer, data RNG and normalisers, multiplies every later lr by ``lr_factor`` and repeats the same steps of data. ``OUT/guard.json`` keeps the
-factor and the list of rollbacks (a resume and the next epoch read it). After ``max_rollbacks``, or with no checkpoint to
+factor and the list of rollbacks (a resume and the next epoch read it), and each checkpoint keeps what the guard had
+seen, so a resumed run raises the same alarms as one that was never stopped. After ``max_rollbacks``, or with no checkpoint to
 go back to, the run ends with an error.
 """
 
@@ -50,6 +51,15 @@ class Guard:
         """Forget the last window (after a rollback), not the lowest median."""
         self.loss, self.gnorm = deque(maxlen=self.rule["window"]), deque(maxlen=self.rule["window"])
 
+    def state(self) -> dict:
+        return {"best": self.best, "loss": list(self.loss), "gnorm": list(self.gnorm)}
+
+    def restore(self, state: dict) -> None:
+        self.best = state["best"]
+        self.reset()
+        self.loss.extend(state["loss"])
+        self.gnorm.extend(state["gnorm"])
+
     def see(self, loss: float, gnorm: float) -> str | None:
         """The reason of an alarm at this step, or None."""
         if not (math.isfinite(loss) and math.isfinite(gnorm)):
@@ -68,8 +78,8 @@ class Guard:
 
 
 def load(out: Path, src: Path | None = None) -> dict:
-    """OUT's record, else the record beside the checkpoint this run starts from, else a new one."""
-    for d in (Path(out), *([Path(src).parent] if src is not None else [])):
+    """OUT's record, else the record beside the checkpoint this run starts from. A run from step 0 has a new one."""
+    for d in (Path(out), Path(src).parent) if src is not None else ():
         if (d / FILE).exists():
             return json.loads((d / FILE).read_text())
     return {"lr_scale": 1.0, "rollbacks": []}

@@ -5,7 +5,8 @@
   otherwise, unless the config says ``corpus_check: "none"`` (tests only).
 - :func:`corpus_sha256`: the sha256 of that manifest (it lists every shard's sha256 and the epoch's training order),
   recorded in the run manifest and in every checkpoint; resume / continue refuse another corpus.
-- :func:`verify_corpus`: recompute the shard sha256 against the manifest (slow, once: ``make_configs``).
+- :func:`verify_corpus`: recompute the shard sha256 against the manifest (all files once in ``make_configs``,
+  the small ones at every start).
 - :func:`run_record`: git commit, torch / triton / CUDA versions, vendored kernel record, device name.
 """
 
@@ -96,15 +97,18 @@ def check_epoch(man: dict | None, steps: int, cfg: dict) -> None:
         raise ValueError(f"steps per epoch {steps} from the shards != {ep['steps']} in the corpus manifest")
 
 
-def verify_corpus(cfg: dict) -> int:
-    """Recompute the sha256 of every train shard's ids and meta against the manifest; returns the number of shards."""
+def verify_corpus(cfg: dict, ids: bool = True) -> int:
+    """Recompute the sha256 of every train shard's ids and meta against the manifest; returns the number of shards.
+    ``ids`` False: only that the ids files are there (they are large), as at every start of the trainer."""
     man = corpus_manifest(cfg)
     if man is None:
         return 0
     train = Path(cfg["train_data"])
     shards = man["splits"]["train"]["shards"]
     for s in shards:
-        got = _sha(train / s["ids"])
+        if not (train / s["ids"]).exists():
+            raise FileNotFoundError(train / s["ids"])
+        got = _sha(train / s["ids"]) if ids else s["ids_sha256"]
         if got != s["ids_sha256"]:
             raise ValueError(f"{train / s['ids']}: sha256 {got[:12]} != manifest {s['ids_sha256'][:12]}")
         meta, want = train / s["ids"].replace(".ids.npy", ".meta.npz"), s.get("meta_content_sha256")

@@ -8,6 +8,8 @@ import json
 import math
 import socket
 
+import numpy as np
+import pytest
 import torch
 import torch.multiprocessing as mp
 
@@ -26,6 +28,27 @@ def _port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def test_a_resume_refuses_changed_metadata(tmp_path):
+    from _train_worker import write_corpus_manifest
+    from jumpspec.train.prepare_data import npz_content_sha256
+    from jumpspec.train.provenance import corpus_sha256
+
+    write_shards(tmp_path / "train", 24, seed=1)
+    write_shards(tmp_path / "heldout", 4, seed=2)
+    path, meta = write_corpus_manifest(tmp_path, 6), tmp_path / "train/shard-00000.meta.npz"
+    man = json.loads(path.read_text())
+    man["splits"]["train"]["shards"][0]["meta_content_sha256"] = npz_content_sha256(meta)
+    path.write_text(json.dumps(man))
+    cfg = tiny_cfg(tmp_path, steps=6, ckpt_every=1, corpus_check="corpus600k")
+    cfg["corpus_manifest_sha256"] = corpus_sha256(cfg)
+    run(cfg, str(tmp_path / "a"), stop_after=1)
+    with np.load(meta) as z:
+        data = dict(z)
+    np.savez(meta, **{**data, "prompt_len": data["prompt_len"] + 5})
+    with pytest.raises(ValueError, match="differs from the manifest"):
+        run(cfg, str(tmp_path / "a"), resume=True, stop_after=2)
 
 
 def test_lr_schedules():

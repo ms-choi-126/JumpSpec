@@ -80,8 +80,9 @@ above, which come from our research engine with quantized draft weights.
 ### SGLang
 
 One command installs SGLang at commit `66c73aed` with our patch, serves the target with and without the adapter, and
-compares the greedy answers. Where they differ, the target rescores the answer and the check fails if a token is more
-than a rounding error below the best one. It needs git and [uv](https://docs.astral.sh/uv/).
+compares the greedy answers. It ends with `PASS_EXACT` if all are the same. Rounding in bfloat16 can also decide a near
+tie differently: `PASS_WITHIN_TOLERANCE` means that some answers differ, but the target itself scores each of their
+tokens as its best one or close to it. It needs git and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/ms-choi-126/JumpSpec.git

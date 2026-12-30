@@ -101,6 +101,52 @@ def test_the_next_epoch_keeps_the_lower_lr_after_a_resume(tmp_path):
         assert torch.equal(t, b["masters"].state_dict()[n]), n
 
 
+def test_a_resume_raises_the_same_alarm(tmp_path):
+    """A checkpoint keeps what the guard had seen: stopping one step before an alarm does not hide it."""
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=12, ckpt_every=1, keep_last=99, guard=dict(RULE, window=3, hits=3))
+    real, n = G.Guard.see, [0]
+
+    def see(self, loss, gnorm):                             # steps 7, 8 and 9 have a high norm
+        n[0] += 1
+        return real(self, loss, 1e9 if n[0] in (7, 8, 9) else 1.0)
+    G.Guard.see = see
+    try:
+        a = run(cfg, str(tmp_path / "a"), stop_after=9)
+        n[0] = 0
+        run(cfg, str(tmp_path / "b"), stop_after=8)
+        b = run(cfg, str(tmp_path / "b"), resume=True, stop_after=9)
+    finally:
+        G.Guard.see = real
+    recs = [json.loads((tmp_path / d / "guard.json").read_text()) for d in "ab"]
+    assert recs[0] == recs[1] and [r["to_step"] for r in recs[0]["rollbacks"]] == [3]
+    assert a["train"]["lr"] == b["train"]["lr"]
+    for k, t in a["masters"].state_dict().items():
+        assert torch.equal(t, b["masters"].state_dict()[k]), k
+
+
+def test_a_refused_resume_leaves_no_record(tmp_path):
+    from jumpspec.train.trainer import latest_ckpt
+
+    _data(tmp_path)
+    rule = dict(RULE, window=1, hits=1, loss_rise=1e9, gnorm_factor=1e9)
+    cfg = tiny_cfg(tmp_path, steps=6, ckpt_every=2, keep_last=9, guard=rule)
+    real, G.Guard.see = _alarm_at({5})
+    try:
+        run(cfg, str(tmp_path / "a"))
+    finally:
+        G.Guard.see = real
+    other = dict(cfg, seed=8)
+    try:
+        run(other, str(tmp_path / "b"), resume_from=latest_ckpt(tmp_path / "a"))
+        raise AssertionError("another seed was accepted")
+    except ValueError as e:
+        assert "seed" in str(e), e
+    assert not (tmp_path / "b/guard.json").exists()
+    b, c = (run(other, str(tmp_path / d), stop_after=1) for d in "bc")
+    assert b["train"]["lr"] == c["train"]["lr"]
+
+
 def test_no_alarm_changes_nothing(tmp_path):
     _data(tmp_path)
     a = run(tiny_cfg(tmp_path, steps=3), str(tmp_path / "a"))

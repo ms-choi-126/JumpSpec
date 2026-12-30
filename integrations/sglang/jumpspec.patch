@@ -164,10 +164,30 @@ index 3b6fe9d3..74f72f25 100644
  
  # Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
 diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
-index 02719218..086256a0 100644
+index 02719218..6b3b45aa 100644
 --- a/python/sglang/srt/managers/req.py
 +++ b/python/sglang/srt/managers/req.py
-@@ -1612,6 +1612,9 @@ class Req(ReqDllmMixin):
+@@ -1366,9 +1366,16 @@ class Req(ReqDllmMixin):
+         return None
+ 
+     def _stop_window_max_len(self) -> int:
+-        return max(
+-            self.sampling_params.stop_str_max_len + 1,
+-            self.sampling_params.stop_regex_max_len + 1,
++        # In context a stop string can start inside a token and span more tokens
++        # than its own encoding, at most one per UTF-8 byte.
++        stop_bytes = max(
++            (len(s.encode("utf-8")) for s in self.sampling_params.stop_strs),
++            default=0,
++        )
++        return 1 + max(
++            stop_bytes,
++            self.sampling_params.stop_str_max_len,
++            self.sampling_params.stop_regex_max_len,
+         )
+ 
+     def _stop_window_tail_len(
+@@ -1612,6 +1619,9 @@ class Req(ReqDllmMixin):
              if not tail_str:
                  return False
  
@@ -177,7 +197,7 @@ index 02719218..086256a0 100644
              # Check stop strings
              if len(self.sampling_params.stop_strs) > 0:
                  for stop_str in self.sampling_params.stop_strs:
-@@ -1621,11 +1624,13 @@ class Req(ReqDllmMixin):
+@@ -1621,11 +1631,13 @@ class Req(ReqDllmMixin):
                          )
                          if match is not None:
                              finished_len, _, suffix_len = match
@@ -196,7 +216,7 @@ index 02719218..086256a0 100644
  
              # Check stop regex
              if len(self.sampling_params.stop_regex_strs) > 0:
-@@ -1670,13 +1675,19 @@ class Req(ReqDllmMixin):
+@@ -1670,13 +1682,19 @@ class Req(ReqDllmMixin):
                          match = None
                      if match is not None:
                          finished_len, matched_text, suffix_len = match
@@ -223,7 +243,7 @@ index 02719218..086256a0 100644
  
          return False
  
-@@ -1747,10 +1758,16 @@ class Req(ReqDllmMixin):
+@@ -1747,10 +1765,16 @@ class Req(ReqDllmMixin):
              self._cap_finished_len_at_max_new_tokens()
              return
  
@@ -569,10 +589,10 @@ index 00000000..a653b9ff
 +        raise ValueError(f"JUMPSPEC does not support {', '.join(rejected)}.")
 diff --git a/python/sglang/srt/speculative/jumpspec_head.py b/python/sglang/srt/speculative/jumpspec_head.py
 new file mode 100644
-index 00000000..f510b49c
+index 00000000..4f6b06b6
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_head.py
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,194 @@
 +# Copyright 2026 SGLang Team
 +# Licensed under the Apache License, Version 2.0.
 +# The gated transition and its scoring are adapted from Tencent/DSpine (Apache-2.0).
@@ -658,25 +678,31 @@ index 00000000..f510b49c
 +            "predecessor_gate": (message, rank),
 +            "bias": (message,),
 +        }
-+        basis = {
-+            name: state.get(f"basis.{name}")
-+            for name in ("directions", "values", "mean")
++        num_checks = max(1, len(state.get("basis.check_tokens", ())))
++        basis_shapes = {
++            "basis.directions": (hidden, rank),
++            "basis.values": (rank,),
++            "basis.mean": (hidden,),
++            "basis.check_tokens": (num_checks,),
++            "basis.check_codes": (num_checks, rank),
 +        }
-+        check = {"basis.check_tokens", "basis.check_codes"}
-+        if set(state) != set(shapes) | check | {f"basis.{name}" for name in basis}:
++        if set(state) != set(shapes) | set(basis_shapes):
 +            raise ValueError(f"Unexpected JumpSpec head tensors: {sorted(state)}.")
-+        for name, shape in shapes.items():
++        for name, shape in (shapes | basis_shapes).items():
 +            if tuple(state[name].shape) != shape:
 +                raise ValueError(
 +                    f"JumpSpec head tensor {name} has shape "
 +                    f"{tuple(state[name].shape)}, expected {shape}."
 +                )
++        for name in shapes:
 +            self.register_buffer(
 +                name,
 +                state[name].to(device=lm_head.device, dtype=lm_head.dtype),
 +                persistent=False,
 +            )
-+        self._basis = basis
++        self._basis = basis = {
++            name: state[f"basis.{name}"] for name in ("directions", "values", "mean")
++        }
 +        self._check_target(
 +            tokens=state["basis.check_tokens"], codes=state["basis.check_codes"]
 +        )
@@ -689,6 +715,12 @@ index 00000000..f510b49c
 +    def _check_target(self, *, tokens: torch.Tensor, codes: torch.Tensor) -> None:
 +        """The adapter stores the codes of some tokens. Another target of the same
 +        shape would only show as a low accept length."""
++        vocab_size = self._lm_head.shape[0]
++        if not 0 <= tokens.min() <= tokens.max() < vocab_size:
++            raise ValueError(
++                "The JumpSpec adapter was trained for another target: it needs more "
++                f"than this target's {vocab_size} tokens."
++            )
 +        rows = self._lm_head[tokens.to(self._lm_head.device)]
 +        found = _token_codes(rows, dtype=torch.float32, **self._basis)
 +        gap = (found - codes.to(found.device)).abs().max().item()
