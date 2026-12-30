@@ -163,6 +163,102 @@ index 3b6fe9d3..74f72f25 100644
  
  
  # Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
+diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
+index 02719218..086256a0 100644
+--- a/python/sglang/srt/managers/req.py
++++ b/python/sglang/srt/managers/req.py
+@@ -1612,6 +1612,9 @@ class Req(ReqDllmMixin):
+             if not tail_str:
+                 return False
+ 
++            # An accepted run can hold several stops; the first one ends it.
++            first = None
++
+             # Check stop strings
+             if len(self.sampling_params.stop_strs) > 0:
+                 for stop_str in self.sampling_params.stop_strs:
+@@ -1621,11 +1624,13 @@ class Req(ReqDllmMixin):
+                         )
+                         if match is not None:
+                             finished_len, _, suffix_len = match
+-                            self.finished_reason = FINISH_MATCHED_STR(
+-                                matched=stop_str, trim_suffix_len=suffix_len
+-                            )
+-                            self.finished_len = finished_len
+-                            return True
++                            if first is None or finished_len < first[0]:
++                                first = (
++                                    finished_len,
++                                    FINISH_MATCHED_STR(
++                                        matched=stop_str, trim_suffix_len=suffix_len
++                                    ),
++                                )
+ 
+             # Check stop regex
+             if len(self.sampling_params.stop_regex_strs) > 0:
+@@ -1670,13 +1675,19 @@ class Req(ReqDllmMixin):
+                         match = None
+                     if match is not None:
+                         finished_len, matched_text, suffix_len = match
+-                        self.finished_reason = FINISHED_MATCHED_REGEX(
+-                            matched=stop_regex_str,
+-                            matched_text=matched_text,
+-                            trim_suffix_len=suffix_len,
+-                        )
+-                        self.finished_len = finished_len
+-                        return True
++                        if first is None or finished_len < first[0]:
++                            first = (
++                                finished_len,
++                                FINISHED_MATCHED_REGEX(
++                                    matched=stop_regex_str,
++                                    matched_text=matched_text,
++                                    trim_suffix_len=suffix_len,
++                                ),
++                            )
++
++            if first is not None:
++                self.finished_len, self.finished_reason = first
++                return True
+ 
+         return False
+ 
+@@ -1747,10 +1758,16 @@ class Req(ReqDllmMixin):
+             self._cap_finished_len_at_max_new_tokens()
+             return
+ 
+-        # Stop string beats EOS/stop-token matched in the same step (speculative
+-        # decoding can accept >1 token): token-based would trim only the last
+-        # token and leak the stop string.
++        # Stop string beats EOS/stop-token matched at the same token: token-based
++        # would trim only the last token and leak the stop string. A stop token
++        # accepted before the string ends the run first.
+         if self._check_str_based_finish(new_accepted_len):
++            str_finish = self.finished_len, self.finished_reason
++            if new_accepted_len == 1 or not (
++                self._check_token_based_finish(new_accepted_tokens)
++                and self.finished_len < str_finish[0]
++            ):
++                self.finished_len, self.finished_reason = str_finish
+             self._cap_finished_len_at_max_new_tokens()
+             return
+ 
+diff --git a/python/sglang/srt/managers/scheduler_components/internal_state.py b/python/sglang/srt/managers/scheduler_components/internal_state.py
+index 32ed5fb7..fa55cbf1 100644
+--- a/python/sglang/srt/managers/scheduler_components/internal_state.py
++++ b/python/sglang/srt/managers/scheduler_components/internal_state.py
+@@ -263,6 +263,11 @@ class SchedulerInternalStateController:
+         algorithm = self.scheduler.spec_algorithm
+         if float(value) == 1.0:
+             return
++        if algorithm.is_jumpspec():
++            raise UpdateRejected(
++                f"Updating {key} is rejected because JUMPSPEC requires acceptance "
++                "thresholds of 1."
++            )
+         if watermark_requires_exact_acceptance(algorithm):
+             raise UpdateRejected(
+                 f"Updating {key} is rejected because {algorithm.name} watermarking requires "
 diff --git a/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py b/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py
 index 4fa5d3d5..f956cf1f 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py
@@ -473,10 +569,10 @@ index 00000000..a653b9ff
 +        raise ValueError(f"JUMPSPEC does not support {', '.join(rejected)}.")
 diff --git a/python/sglang/srt/speculative/jumpspec_head.py b/python/sglang/srt/speculative/jumpspec_head.py
 new file mode 100644
-index 00000000..b1a1c471
+index 00000000..f510b49c
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_head.py
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,182 @@
 +# Copyright 2026 SGLang Team
 +# Licensed under the Apache License, Version 2.0.
 +# The gated transition and its scoring are adapted from Tencent/DSpine (Apache-2.0).
@@ -548,7 +644,11 @@ index 00000000..b1a1c471
 +        self._lm_head = lm_head
 +        self._final_norm = final_norm
 +
-+        hidden = lm_head.shape[1]
++        vocab_size, hidden = lm_head.shape
++        if not 1 <= config.top_k <= vocab_size:
++            raise ValueError(
++                f"JumpSpec top_k is {config.top_k}, expected 1 to {vocab_size}."
++            )
 +        rank, message = config.rank, config.message_size
 +        shapes = {
 +            "readout": (rank, hidden),

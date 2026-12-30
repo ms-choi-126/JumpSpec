@@ -154,6 +154,10 @@ def validate(cfg: dict) -> dict:
         raise ValueError("gdn_mode must be 'scan' or 'split'")
     if cfg["block"] + 1 != cfg["max_block"]:
         raise ValueError("the recipe drafts block = max_block - 1 slots")
+    if not 1 <= cfg["block"] <= 15:
+        raise ValueError("block must be 1 to 15")
+    if missing := sorted(set(DEFAULTS["targets"]) - set(cfg["targets"])):
+        raise ValueError(f"targets lacks {missing}: the engines load an adapter on every projection")
     if cfg["hc_forks"] != 1 or float(cfg["hc_fork_weight"]) != 1.0:
         raise ValueError("hc_forks must be 1 at hc_fork_weight 1.0: the HC fork (x_L0[e]) trains the published "
                          "decode rule fork=accepted")
@@ -809,6 +813,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
     guard = GUARD.Guard(cfg["guard"], cfg["grad_clip"]) if cfg.get("guard") else None
     with rank_local("reading the guard record", on, device):
         guard_rec = GUARD.load(out, src) if guard is not None else {"lr_scale": 1.0, "rollbacks": []}
+        if lead and guard_rec["rollbacks"] and not (out / GUARD.FILE).exists():
+            GUARD.save(out, guard_rec)          # from the epoch before: a resume of this one reads only OUT
     # every rank must start the same run: same source, config, plan, stop settings (a per-node mismatch would leave
     # ranks in different collectives later)
     start_key = json.dumps({"resume": bool(resume), "src": str(src), "cfg": cfg, "stop_after": stop_after,

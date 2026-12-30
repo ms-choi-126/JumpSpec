@@ -19,6 +19,7 @@ from pathlib import Path
 import torch
 
 from jumpspec.train.environment import versions
+from jumpspec.train.prepare_data import npz_content_sha256
 from jumpspec.train.target_pin import PINS
 
 REPO = Path(__file__).resolve().parents[3]
@@ -96,7 +97,7 @@ def check_epoch(man: dict | None, steps: int, cfg: dict) -> None:
 
 
 def verify_corpus(cfg: dict) -> int:
-    """Recompute every train shard's ids sha256 against the manifest; returns the number of shards checked."""
+    """Recompute the sha256 of every train shard's ids and meta against the manifest; returns the number of shards."""
     man = corpus_manifest(cfg)
     if man is None:
         return 0
@@ -106,6 +107,13 @@ def verify_corpus(cfg: dict) -> int:
         got = _sha(train / s["ids"])
         if got != s["ids_sha256"]:
             raise ValueError(f"{train / s['ids']}: sha256 {got[:12]} != manifest {s['ids_sha256'][:12]}")
+        meta, want = train / s["ids"].replace(".ids.npy", ".meta.npz"), s.get("meta_content_sha256")
+        if want is not None and npz_content_sha256(meta) != want:
+            raise ValueError(f"{meta}: its content differs from the manifest")
+    names = {s["ids"].replace(".ids.npy", ".meta.npz") for s in shards}
+    extra = sorted(p.name for p in train.glob("*.meta.npz") if p.name not in names)
+    if extra:
+        raise ValueError(f"{train} holds shards that the manifest does not list: {extra[:3]}")
     return len(shards)
 
 

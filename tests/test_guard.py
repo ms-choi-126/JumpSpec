@@ -80,6 +80,27 @@ def test_rollback_repeats_the_steps_at_a_lower_lr(tmp_path):
     assert a["drv_norm"] == b["drv_norm"] and a["drv_norm_hc"] == b["drv_norm_hc"]
 
 
+def test_the_next_epoch_keeps_the_lower_lr_after_a_resume(tmp_path):
+    """The next epoch writes to another directory; a resume of it must still find the rollback of the one before."""
+    from jumpspec.train.trainer import epochs_config, latest_ckpt
+
+    _data(tmp_path)
+    rule = dict(RULE, window=1, hits=1, loss_rise=1e9, gnorm_factor=1e9)
+    cfg = tiny_cfg(tmp_path, steps=6, ckpt_every=2, keep_last=9, guard=rule)
+    real, G.Guard.see = _alarm_at({5})
+    try:
+        run(cfg, str(tmp_path / "epoch1"))
+    finally:
+        G.Guard.see = real
+    nxt, src = epochs_config(cfg, 6, epochs=3), latest_ckpt(tmp_path / "epoch1")
+    a = run(nxt, str(tmp_path / "a"), continue_from=src, stop_after=9)
+    run(nxt, str(tmp_path / "b"), continue_from=src, stop_after=8)
+    b = run(nxt, str(tmp_path / "b"), resume=True, stop_after=9)
+    assert a["train"]["lr"] == b["train"]["lr"]
+    for n, t in a["masters"].state_dict().items():
+        assert torch.equal(t, b["masters"].state_dict()[n]), n
+
+
 def test_no_alarm_changes_nothing(tmp_path):
     _data(tmp_path)
     a = run(tiny_cfg(tmp_path, steps=3), str(tmp_path / "a"))

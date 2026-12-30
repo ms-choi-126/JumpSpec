@@ -32,7 +32,7 @@ index 7ca649d..40f107d 100644
  | Suffix decoding | Low to medium gain | Medium gain | No extra draft model; matches against prior responses too. |
 diff --git a/docs/features/speculative_decoding/jumpspec.md b/docs/features/speculative_decoding/jumpspec.md
 new file mode 100644
-index 0000000..c1cb116
+index 0000000..d33b1ed
 --- /dev/null
 +++ b/docs/features/speculative_decoding/jumpspec.md
 @@ -0,0 +1,61 @@
@@ -49,7 +49,7 @@ index 0000000..c1cb116
 +
 +`model` is a JumpSpec adapter, a folder or Hub repo with `jumpspec_config.json` and
 +`model.safetensors`. It must be trained for the target you serve: vLLM compares the
-+layer count, the hidden size and the LM head with those of the adapter's target and
++layer count, the hidden size and a sample of the LM head with those of the adapter's target and
 +refuses to start if they differ. To download it to another folder, set
 +`"draft_load_config": {"download_dir": "<folder>"}`.
 +
@@ -1662,6 +1662,47 @@ index 0000000..c3b5316
 +        bonus=LoRAFactors(a=torch.randn(RANK, HIDDEN), b=torch.randn(HIDDEN, RANK)),
 +        head={},
 +    )
+diff --git a/tests/v1/worker/test_mixed_warmup_gate.py b/tests/v1/worker/test_mixed_warmup_gate.py
+index d893ef4..20b2437 100644
+--- a/tests/v1/worker/test_mixed_warmup_gate.py
++++ b/tests/v1/worker/test_mixed_warmup_gate.py
+@@ -29,7 +29,11 @@ def _fail(*args, **kwargs):
+ def test_mixed_warmup_skipped_for_single_seq(max_num_reqs):
+     """A mixed prefill+decode step needs >=2 requests; with max_num_reqs < 2
+     the warmup must be skipped without touching the worker callbacks."""
+-    runner = SimpleNamespace(is_pooling_model=False, max_num_reqs=max_num_reqs)
++    runner = SimpleNamespace(
++        is_pooling_model=False,
++        max_num_reqs=max_num_reqs,
++        scheduler_config=SimpleNamespace(max_num_active_seqs=None),
++    )
+ 
+     assert (
+         run_mixed_prefill_decode_warmup(
+@@ -47,6 +51,7 @@ def test_mixed_warmup_disables_watermarking():
+     runner = SimpleNamespace(
+         is_pooling_model=False,
+         max_num_reqs=2,
++        scheduler_config=SimpleNamespace(max_num_active_seqs=None),
+         max_num_tokens=32,
+         speculative_config=None,
+         kv_cache_config=KVCacheConfig(
+@@ -89,6 +94,7 @@ def test_mixed_warmup_reserves_drafting_slots():
+     runner = SimpleNamespace(
+         is_pooling_model=False,
+         max_num_reqs=2,
++        scheduler_config=SimpleNamespace(max_num_active_seqs=None),
+         max_num_tokens=32,
+         speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=1),
+         kv_cache_config=KVCacheConfig(
+@@ -121,6 +127,7 @@ def test_mixed_warmup_skips_when_drafting_slots_exhaust_budget():
+     runner = SimpleNamespace(
+         is_pooling_model=False,
+         max_num_reqs=2,
++        scheduler_config=SimpleNamespace(max_num_active_seqs=None),
+         max_num_tokens=4,
+         max_model_len=128,
+         speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=1),
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
 index 67e8334..7c5a9a2 100644
 --- a/vllm/config/speculative.py
@@ -1941,6 +1982,27 @@ index 85a442a..c9a80fa 100644
                      if num_new_tokens == 0:
                          # The request cannot be scheduled. Release any encoder
                          # cache hits pinned before num_new_tokens dropped to 0,
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index 052b3b9..f3366a4 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -753,6 +753,16 @@ class AsyncLLM(EngineClient):
+                 "Resumable requests are not supported for encoder-only or "
+                 "diffusion models."
+             )
++        spec_config = self.vllm_config.speculative_config
++        if (
++            spec_config is not None
++            and spec_config.method == "jumpspec"
++            and self.model_config.is_hybrid
++        ):
++            # The next chunk would read the recurrent state of an earlier token.
++            raise VLLMValidationError(
++                "Input streaming is not supported with JumpSpec on hybrid models."
++            )
+ 
+     @staticmethod
+     def _validate_streaming_input_sampling_params(
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py
 new file mode 100644
 index 0000000..e69de29
@@ -3398,6 +3460,37 @@ index aa43148..5b7f106 100644
      "single_forward": _builtin(
          "single_forward.config", "SingleForwardSpeculatorConfig"
      ),
+diff --git a/vllm/v1/worker/gpu/warmup.py b/vllm/v1/worker/gpu/warmup.py
+index bd0ad11..16a6950 100644
+--- a/vllm/v1/worker/gpu/warmup.py
++++ b/vllm/v1/worker/gpu/warmup.py
+@@ -278,7 +278,12 @@ def run_mixed_prefill_decode_warmup(
+     prefill_only_fallback, the prefills run alone when request slots rather
+     than tokens limit them, including on a runner limited to one request.
+     """
+-    with_decode = model_runner.max_num_reqs >= 2
++    # The scheduler admits at most max_num_active_seqs requests into a step.
++    max_num_reqs = model_runner.max_num_reqs
++    max_num_active_seqs = model_runner.scheduler_config.max_num_active_seqs
++    if max_num_active_seqs is not None:
++        max_num_reqs = min(max_num_reqs, max_num_active_seqs)
++    with_decode = max_num_reqs >= 2
+     if model_runner.is_pooling_model or not (with_decode or prefill_only_fallback):
+         return False
+ 
+@@ -288,12 +293,7 @@ def run_mixed_prefill_decode_warmup(
+     num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
+     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
+     num_draft_slots = _num_draft_slots(model_runner)
+-    max_num_reqs = model_runner.max_num_reqs
+     if spread_prefills:
+-        # The scheduler admits at most max_num_active_seqs requests into a step.
+-        max_num_active_seqs = model_runner.scheduler_config.max_num_active_seqs
+-        if max_num_active_seqs is not None:
+-            max_num_reqs = min(max_num_reqs, max_num_active_seqs)
+         num_requested = _cap_num_warmup_reqs(model_runner, max_num_reqs, 1)
+         if num_requested <= cdiv(num_tokens, max_prefill_len):
+             return False
 diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
 index 4715c94..e85e554 100644
 --- a/vllm/v1/worker/gpu_worker.py
