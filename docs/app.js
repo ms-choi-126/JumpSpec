@@ -302,48 +302,87 @@
     for (var k in at) a[k] = at[k];
     return S("text", a, st, null, txt);
   }
+  // Layers run left to right, tokens are rows. Drafting enters at the middle and never runs the left half.
   (function diagram() {
-    var X0 = 128, DX = 40, N = 6, top = 66, mid = 200, bot = 330, B0 = 424, BD = 38, BN = 5, acc = 3;
-    var defs = S("defs", {}), mk = S("marker", { id: "arr", viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto" }, 0, defs);
+    var M = SMALL, W = M ? 420 : 1080, XA = M ? 34 : 176, XB = M ? 348 : 916, mid = (XA + XB) / 2;
+    var P = M ? 25 : 31, H = M ? 17 : 21, C = 12, cw = (XB - XA) / C, N = 6, BN = 5, acc = 3, top = M ? 34 : 42;
+    var low = top + N * P + (M ? 58 : 62), end = low + BN * P, fs = M ? 15 : 15;
+    svg.setAttribute("viewBox", "0 0 " + W + " " + (end + (M ? 4 : 6)));
+    function y(i) { return top + i * P; }
+    function yb(i) { return low + i * P; }
+    function cell(c, yy, fill, st, delay) {
+      var e = S("rect", { x: XA + c * cw + 1.5, y: yy, width: cw - 3, height: H, rx: 2, fill: fill }, st);
+      if (delay) e.setAttribute("data-d", delay);
+      return e;
+    }
+    function text(x, yy, s, at, st) { var a = { "font-size": fs, fill: "#000000" }; for (var k in at) a[k] = at[k]; return T(x, yy, s, a, st); }
+    var defs = S("defs", {}), mk = S("marker", { id: "arr", viewBox: "0 0 10 10", refX: 7, refY: 5, markerWidth: 5, markerHeight: 5, orient: "auto" }, 0, defs);
     S("path", { d: "M0 0 L10 5 L0 10 z", fill: RED }, 0, mk);
-    S("rect", { x: 100, y: top, width: 526, height: bot - top, fill: "#ffffff" });
-    T(0, top + 20, "Final"); T(0, top + 38, "layers");
-    T(0, mid + 34, "First"); T(0, mid + 52, "layers");
-    S("line", { x1: 0, x2: 626, y1: mid, y2: mid, stroke: G400, "stroke-dasharray": "3 4" });
-    T(0, mid - 7, "Middle", { fill: "#000000" });
-    for (var i = 0; i < N; i++) {
-      var x = X0 + i * DX, ok = i <= acc;
-      S("rect", { x: x - 11, y: top + 5, width: 22, height: bot - top - 10, fill: G800 }, 1);
-      if (!ok) S("rect", { x: x - 11, y: top + 5, width: 22, height: bot - top - 10, fill: G200 }, 2);
-      T(x, bot + 24, i ? "d" + i : "x", { "text-anchor": "middle", fill: "#000000" });
-      if (i) T(x, top - 10, ok ? "✓" : "✕", { "text-anchor": "middle", fill: ok ? "#000000" : G400, "font-size": 15 }, 2);
+    var midText = { "text-anchor": "middle", fill: G600 }, endText = { "text-anchor": "end", fill: G600 };
+    text(XA, top - 14, M ? "First layer" : "First layer", { fill: G600 });
+    text(mid, top - 14, "Middle", midText);
+    text(XB, top - 14, "Last layer", endText);
+    if (!M) {
+      text(0, y(0) + 16, "Verify", { "font-size": 20 }); text(0, y(0) + 38, "every layer", { fill: G600 });
+      text(0, yb(0) + 16, "Draft", { "font-size": 20 }); text(0, yb(0) + 38, "last half only", { fill: G600 });
+    } else text(0, low - 14, "Next block", {});
+    var i, c;
+    for (i = 0; i < N; i++) {
+      var ok = i <= acc, base = y(i) + H - (M ? 4 : 5);
+      text(XA - 10, base, i ? "d" + i : "x", { "text-anchor": "end" });
+      for (c = 0; c < C; c++) {
+        cell(c, y(i), "#e4e4e4");
+        cell(c, y(i), G800, 1, c * 60);
+        if (!ok) { var q = cell(c, y(i), G200, 2); q.setAttribute("stroke", G200); q.setAttribute("stroke-width", 1); }
+      }
+      if (i) text(XB + (M ? 14 : 18), base, ok ? "✓" : "✕", { "text-anchor": "middle", fill: ok ? "#000000" : G400 }, 2);
     }
-    T(X0 - 11, bot + 50, "Last token and its drafts");
-    var bx = X0 + acc * DX;
-    S("rect", { x: bx - 13, y: top - 60, width: 26, height: 26, fill: RED }, 2);
-    T(bx, top - 42, "b", { "text-anchor": "middle", fill: "#ffffff", "font-size": 15 }, 2);
-    T(bx - 22, top - 42, "Bonus token", { "text-anchor": "end", fill: "#000000" }, 2);
-    S("circle", { cx: bx, cy: mid, r: 8, fill: RED, stroke: "#ffffff", "stroke-width": 2 }, 3);
-    S("path", { d: "M" + (bx + 10) + " " + mid + " H " + (B0 - 20), fill: "none", stroke: RED, "stroke-width": 2.5, "marker-end": "url(#arr)" }, 3);
-    S("path", { d: "M" + (bx + 14) + " " + (top - 47) + " H 372 V " + (mid - 2), fill: "none", stroke: RED, "stroke-width": 1.5, "stroke-dasharray": "4 4" }, 3);
-    for (var j = 0; j < BN; j++) {
-      var y = B0 + j * BD;
-      S("rect", { x: y - 11, y: top + 5, width: 22, height: mid - top - 5, fill: RED }, 4);
-      S("path", { d: "M" + y + " " + (top + 1) + " V " + (top - 12), stroke: RED, "stroke-width": 2, "marker-end": "url(#arr)" }, 4);
+    function token(x, yy, st, delay) {                       // the bonus token, a red square
+      var r = S("rect", { x: x, y: yy - 2, width: H + 4, height: H + 4, rx: 3, fill: RED }, st);
+      var t = text(x + H / 2 + 2, yy + H - (M ? 4 : 5), "b", { "text-anchor": "middle", fill: "#ffffff" }, st);
+      if (delay) { r.setAttribute("data-d", delay); t.setAttribute("data-d", delay); }
     }
-    T(B0 - 11, top - 26, "Next block, all at once", { fill: "#000000" }, 4);
-    T(B0 - 11, mid + 34, "Drafting skips", {}, 4);
-    T(B0 - 11, mid + 52, "the first layers", {}, 4);
+    token(XB + (M ? 28 : 36), y(acc), 2, 250);
+    if (M) text(W, y(acc + 1) + H, "bonus", { "text-anchor": "end" }, 2);
+    else text(XB + 68, y(acc) + 16, "Bonus token", {}, 2);
+    // Step 3: the jump
+    var in0 = yb(2) + H / 2;
+    S("rect", { x: XA + 1.5, y: low, width: mid - XA - 3, height: end - low - (P - H), rx: 3, fill: "none", stroke: G400, "stroke-dasharray": "4 5" }, 3);
+    token(XA - H - 8, yb(2), 3);
+    S("path", { d: "M" + mid + " " + (y(acc) + H / 2) + " V " + (low - 2), fill: "none", stroke: RED, "stroke-width": 2.5, pathLength: 1, "class": "draw" }, 3);
+    S("circle", { cx: mid, cy: y(acc) + H / 2, r: M ? 6 : 7, fill: RED, stroke: "#ffffff", "stroke-width": 2 }, 3);
+    if (!M) text(mid + 14, low - 24, "Middle-layer state", {}, 3);
+    S("path", { d: "M" + (XA + 2) + " " + in0 + " C " + (XA + (mid - XA) * .25) + " " + (low - 8) + " " + (XA + (mid - XA) * .75) + " " + (low - 8) + " " + (mid - 14) + " " + (in0 - 9), fill: "none", stroke: RED, "stroke-width": 3, pathLength: 1, "class": "draw" }, 3);
+    S("path", { d: "M" + (mid - 16) + " " + (in0 - 11) + " L " + (mid - 5) + " " + (in0 - 1), fill: "none", stroke: RED, "stroke-width": 3, "marker-end": "url(#arr)" }, 3).setAttribute("data-d", 550);
+    text((XA + mid) / 2, yb(3) + H, "Jump", { "text-anchor": "middle", "font-size": M ? 17 : 22, fill: RED }, 3);
+    S("rect", { x: mid - 4, y: low, width: 4, height: end - low - (P - H), rx: 2, fill: RED }, 3).setAttribute("data-d", 500);
+    // Step 4: the last half drafts every row at once
+    for (i = 0; i < BN; i++) {
+      for (c = C / 2; c < C; c++) { cell(c, yb(i), "#e4e4e4"); cell(c, yb(i), RED, 4, (c - C / 2) * 90); }
+      text(XB + (M ? 14 : 18), yb(i) + H - (M ? 4 : 5), "d" + (i + 1), { "text-anchor": M ? "start" : "middle", fill: RED }, 4).setAttribute("data-d", 600);
+    }
+    if (!M) { text(XB + 46, yb(2) + 7, "All tokens", {}, 4).setAttribute("data-d", 600); text(XB + 46, yb(2) + 26, "in one pass", {}, 4).setAttribute("data-d", 600); }
   })();
   var stepEls = document.querySelectorAll(".step"), cur = 1, autoTimer = null;
-  function setStep(n) {
+  function show(e, on, delay) {
+    e.style.transitionDelay = (on && delay ? delay : 0) + "ms";
+    e.style.opacity = on ? "" : "0"; e.classList.toggle("on", on);
+  }
+  function setStep(n, still) {
+    var parts = svg.querySelectorAll("[data-s]");
+    each(parts, function (e) { if (+e.getAttribute("data-s") >= n) { e.style.transition = "none"; show(e, false); } });
+    svg.getBoundingClientRect();                             // apply the hidden state before the parts come in
+    each(parts, function (e) {
+      var s = +e.getAttribute("data-s");
+      e.style.transition = still ? "none" : "opacity .35s, stroke-dashoffset .8s";
+      show(e, s <= n, still || s < n ? 0 : +e.getAttribute("data-d"));
+    });
     cur = n;
-    each(svg.querySelectorAll("[data-s]"), function (e) { e.style.opacity = (+e.getAttribute("data-s") <= n) ? "" : "0"; });
     each(stepEls, function (e) { e.classList.toggle("is-on", +e.dataset.step === n); });
   }
-  each(stepEls, function (e) { e.querySelector("button").addEventListener("click", function () { clearInterval(autoTimer); setStep(+e.dataset.step); }); });
-  setStep(4);
-  if (!reduceMotion) { setStep(1); autoTimer = setInterval(function () { setStep(cur % 4 + 1); }, 3200); }
+  each(stepEls, function (e) { e.querySelector("button").addEventListener("click", function () { clearInterval(autoTimer); setStep(+e.dataset.step, reduceMotion); }); });
+  setStep(4, true);
+  if (!reduceMotion) { setStep(1); autoTimer = setInterval(function () { setStep(cur % 4 + 1); }, 3000); }
 
   /* ---------------- Results ---------------- */
   var COLS = ["Math", "Code", "Chat", "Knowledge", "Mean"], TEMPS = ["T0", "T1"], TEMPNAMES = ["Greedy", "Sampling"];

@@ -111,25 +111,24 @@
     <div class="container">
       <div class="section-head">
         <h2>Jump over the first half</h2>
-        <p class="section-lede">The last half of the frozen model drafts a whole block in parallel. The full model verifies every token.</p>
+        <p class="section-lede">The last half of the frozen model drafts a whole block in parallel. <br class="wide">On Qwen3-4B, this takes 46% less time than drafting with every layer.</p>
       </div>
 
       <div class="method-grid">
         <ol class="steps" id="steps">
           <li class="step is-on" data-step="1"><button type="button"><span class="step-n">1</span><span><strong>Verify</strong><span class="step-t">The target checks the drafts with all of its layers.</span></span></button></li>
-          <li class="step" data-step="2"><button type="button"><span class="step-n">2</span><span><strong>Accept</strong><span class="step-t">It keeps the accepted prefix and adds one bonus token.</span></span></button></li>
-          <li class="step" data-step="3"><button type="button"><span class="step-n">3</span><span><strong>Start from the middle</strong><span class="step-t">The next block starts from the middle-layer state and the bonus token.</span></span></button></li>
-          <li class="step" data-step="4"><button type="button"><span class="step-n">4</span><span><strong>Draft</strong><span class="step-t">The remaining layers draft the whole block in one pass.</span></span></button></li>
+          <li class="step" data-step="2"><button type="button"><span class="step-n">2</span><span><strong>Accept</strong><span class="step-t">It keeps the correct drafts and adds a bonus token.</span></span></button></li>
+          <li class="step" data-step="3"><button type="button"><span class="step-n">3</span><span><strong>Jump</strong><span class="step-t">The next block starts at the middle, from the state saved there and the bonus token.</span></span></button></li>
+          <li class="step" data-step="4"><button type="button"><span class="step-n">4</span><span><strong>Draft</strong><span class="step-t">The last half drafts the whole block in one pass.</span></span></button></li>
         </ol>
         <figure class="diagram-wrap">
-          <svg id="diagram" viewBox="0 0 640 400" role="img" aria-labelledby="diagTitle diagDesc">
+          <svg id="diagram" viewBox="0 0 1080 460" role="img" aria-labelledby="diagTitle diagDesc">
             <title id="diagTitle">One JumpSpec round</title>
             <desc id="diagDesc">Drafted tokens pass through all layers for verification. The next block starts at the middle layer and runs only the final layers.</desc>
           </svg>
         </figure>
       </div>
 
-      <aside class="insight"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.01"/></svg><div><strong>Key insight</strong><p>Drafting reuses the target's own weights and its key–value cache. Jumping over the first half cuts forward time per draft token by 46% on Qwen3-4B.</p></div></aside>
 
       <div class="pair">
         <figure class="panel">
