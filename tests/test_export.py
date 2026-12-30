@@ -28,7 +28,8 @@ def test_export(tmp_path):
             name = "head." + head.get(name, name.removesuffix(".weight"))
         name = name.removeprefix("target.").replace("late_bonus.", "bonus.")
         assert torch.equal(left.pop(name), value.detach()), name
-    assert sorted(left) == ["head.basis.directions", "head.basis.mean", "head.basis.values"]
+    assert sorted(left) == ["head.basis.check_codes", "head.basis.check_tokens", "head.basis.directions",
+                            "head.basis.mean", "head.basis.values"]
 
     record = json.loads((tmp_path / "out/training.json").read_text())
     assert record["step"] == 7 and record["config"] == {"lr": 1.0}

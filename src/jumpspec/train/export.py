@@ -44,6 +44,9 @@ def export_state(state: dict, base_model: str = TARGET_REPO) -> tuple[dict, dict
     tensors |= {f"head.{new}": head[old] for new, old in names.items()}
     tensors |= {f"head.basis.{n}": state["r_lc"]["basis"][n].to(torch.float64)
                 for n in ("directions", "values", "mean")}
+    # Codes of a few tokens, so that the server can refuse another target of the same shape.
+    tensors["head.basis.check_tokens"] = torch.as_tensor(state["r_lc"]["check_ids"], dtype=torch.int64)
+    tensors["head.basis.check_codes"] = state["r_lc"]["check_codes"].to(torch.float32)
     config = {"format_version": FORMAT_VERSION, "base_model_name_or_path": base_model,
               "num_hidden_layers": meta["n_layers"], "hidden_size": params["slot_embed"].shape[1],
               "draft_start_layer": meta["L0"], "block_size": meta["block"], "lora_rank": meta["rank"],
