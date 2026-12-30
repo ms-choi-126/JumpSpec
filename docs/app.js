@@ -17,9 +17,9 @@
   function fmt(x, d) { return x.toFixed(d); }
   function each(list, f) { Array.prototype.forEach.call(list, f); }
 
-  $("mainHead").textContent = speedText(OURS);
   document.querySelectorAll("#heroStats .stat").forEach(function (el) {
-    var h = R.hero[el.dataset.target], note = el.querySelector(".note");
+    var id = el.dataset.target, h = R.hero[id], note = el.querySelector(".note");
+    if (id === MAIN.target) { h.ours = MAIN.T0[OURS][4]; h.base = MAIN.T0[h.name][4]; h.short = MAIN.short; } // one source for the headline target
     el.querySelector(".num").textContent = h.ours.toFixed(h.short ? 1 : 2) + "×";
     if (h.name) {
       note.textContent = Math.round((h.ours / h.base - 1) * 100) + "% faster than " + h.name;
@@ -420,6 +420,7 @@
     function draw() {
       var D = tg[temp], box = $(o.bars), max = 6;
       box.innerHTML = "";
+      if (o.onDraw) o.onDraw(val(OURS, D[OURS][col], true), col, temp);
       var head = el("div", "bar-row head");
       ["Method", "", "Speedup", col === 4 ? "Tokens per round" : ""].forEach(function (h, i) { head.appendChild(el("span", i > 1 ? "r" : "", h)); });
       box.appendChild(head);
@@ -447,7 +448,10 @@
     seg($(o.controls), "Category", COLS, 4, function (i) { col = i; draw(); });
     draw();
   }
-  chart({ data: MAIN, controls: "mainControls", bars: "mainBars", table: "mainTable" });
+  chart({ data: MAIN, controls: "mainControls", bars: "mainBars", table: "mainTable", onDraw: function (v, col, temp) {
+    $("mainHead").textContent = v;
+    $("mainLede").textContent = (col === 4 ? "Mean speedup over 11 benchmarks" : COLS[col] + " speedup") + " against autoregressive decoding. " + TEMPNAMES[TEMPS.indexOf(temp)] + ", GB300, batch size 1.";
+  } });
   var SUB = R.targets["Qwen3-8B"];
   $("resLede").textContent = SUB.note.replace(/ · /g, ", ") + ". " + SUB.baselineNote;
   chart({ data: SUB, controls: "subControls", bars: "bars", table: "resTable", axis: true });
@@ -455,7 +459,7 @@
   var gridTemp = "T0";
   seg($("gridControls"), "Decoding", TEMPNAMES, 0, function (i) { gridTemp = TEMPS[i]; grid(); });
   function grid() {
-    var t = $("grid3"), D = R.grid[gridTemp], wins = 0, all = 0, hr = el("tr"), th = el("thead"), tb = el("tbody");
+    var t = $("grid3"), D = R.grid[gridTemp], hr = el("tr"), th = el("thead"), tb = el("tbody");
     t.innerHTML = "";
     [""].concat(R.gpus).forEach(function (h) { var c = el(h ? "th" : "td", "", h); if (h) c.scope = "col"; hr.appendChild(c); });
     th.appendChild(hr); t.appendChild(th);
@@ -463,13 +467,12 @@
       var tr = el("tr"), name = el("th", "", m); name.scope = "row"; tr.appendChild(name);
       D[m].forEach(function (v) {
         var lost = Array.isArray(v), td = el("td", lost ? "" : "win", fmt(lost ? v[0] : v, 2) + "×");
-        if (lost) td.appendChild(el("small", "", v[1] + " " + fmt(v[2], 2) + "×")); else wins += 1;
-        all += 1; tr.appendChild(td);
+        if (lost) td.appendChild(el("small", "", v[1] + " " + fmt(v[2], 2) + "×"));
+        tr.appendChild(td);
       });
       tb.appendChild(tr);
     });
     t.appendChild(tb);
-    $("gridLede").textContent = "JumpSpec is the fastest in " + (wins === 9 ? "all nine" : wins === 7 ? "seven of nine" : wins + " of " + all) + " pairings" + (gridTemp === "T0" ? "." : " under sampling.");
   }
   grid();
 

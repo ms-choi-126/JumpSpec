@@ -151,10 +151,10 @@
     <div class="container">
       <div class="section-head">
         <h2><span id="mainHead">4.7×</span> on Qwen3.8-27B</h2>
-        <p class="section-lede">Speedup over autoregressive decoding on GB300, batch size 1.</p>
+        <p class="section-lede" id="mainLede">Mean speedup over 11 benchmarks against autoregressive decoding. Greedy, GB300, batch size 1.</p>
       </div>
+      <div class="result-controls main-controls" id="mainControls"></div>
       <div class="panel">
-        <div class="result-controls" id="mainControls"></div>
         <div class="bars big" id="mainBars" role="list"></div>
         <details class="table-view">
           <summary>All 11 benchmarks</summary>
@@ -162,16 +162,14 @@
         </details>
       </div>
 
-      <h3 class="sub">Three models, three GPUs</h3>
+      <div class="sub"><h3>Three models, three GPUs</h3><div class="result-controls" id="gridControls"></div></div>
       <div class="panel">
-        <div class="panel-top"><p class="panel-lede" id="gridLede" aria-live="polite"></p><div class="result-controls" id="gridControls"></div></div>
         <div class="table-scroll"><table class="grid3" id="grid3"></table></div>
-        <p class="fig-cap">Mean speedup over 11 benchmarks, batch size 1. Red marks a JumpSpec win.</p>
+        <p class="fig-cap">JumpSpec mean speedup over 11 benchmarks, batch size 1. Red marks the fastest of all methods.</p>
       </div>
 
-      <h3 class="sub">Qwen3-8B by category</h3>
+      <div class="sub"><h3>Qwen3-8B by category</h3><div class="result-controls" id="subControls"></div></div>
       <div class="panel">
-        <div class="result-controls" id="subControls"></div>
         <div class="bars" id="bars" role="list"></div>
         <p class="fig-cap" id="resLede"></p>
         <details class="table-view">
@@ -180,7 +178,7 @@
         </details>
       </div>
 
-      <h3 class="sub">Larger batches, longer contexts</h3>
+      <div class="sub"><h3>Larger batches, longer contexts</h3></div>
       <div class="pair">
         <figure class="panel">
           <svg id="batchChart" viewBox="0 0 560 350" role="img" aria-label="Speedup against batch size"></svg>

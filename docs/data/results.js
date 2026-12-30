@@ -36,9 +36,9 @@ window.JS_RESULTS = {
       "SoloSpec": [3.10, 3.34, 3.11, 3.23, 2.40, 2.24, 1.78, 1.91, 1.49, 2.30, 2.23]
     }
   },
-  // First screen: greedy mean speedup and the fastest baseline. 27B on GB300 (not final, see main), the others on B200.
+  // First screen: greedy mean speedup and the fastest baseline. 27B is read from main, the others are on B200.
   hero: {
-    "Qwen3.8-27B":  { ours: 4.7, short: true, name: "DSpine", base: 3.86, tag: "SOTA, official release" },
+    "Qwen3.8-27B":  { name: "DSpine", tag: "SOTA, official release" },
     "Qwen3-8B":     { ours: 4.97, methods: 14 },
     "Qwen3-4B":     { ours: 4.48, methods: 14 },
     "Llama-3.2-3B": { ours: 4.22, methods: 13 }
