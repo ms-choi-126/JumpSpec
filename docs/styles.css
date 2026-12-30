@@ -31,11 +31,8 @@ button { font: inherit; color: inherit; }
 /* buttons */
 .ic { width: 1.15em; height: 1.15em; flex: none; }
 .btn { display: inline-flex; align-items: center; gap: .5rem; border-radius: 8px; font-family: var(--head); font-size: .9375rem; line-height: 1.25rem; padding: .5rem .8rem; border: 1px solid transparent; background: none; text-decoration: none; cursor: pointer; white-space: nowrap; transition: background .15s, color .15s, border-color .15s; }
-.btn-lg { padding: .8rem 1.2rem; font-size: 1rem; }
 .btn-solid { background: var(--black); color: var(--white); }
 .btn-solid:hover { background: var(--g800); }
-.btn-line { border-color: var(--black); }
-.btn-line:hover { background: var(--black); color: var(--white); }
 .btn-ghost:hover { text-decoration: underline; text-underline-offset: .25em; }
 .btn-dark { border-color: var(--g600); color: var(--g200); font-size: .875rem; }
 .btn-dark:hover { border-color: var(--g200); color: var(--white); }
@@ -59,13 +56,10 @@ button { font: inherit; color: inherit; }
 .hero-title { font-size: clamp(3.4rem, min(10.5vw, 17vh), 8.5rem); line-height: 1; letter-spacing: -.03em; margin-left: -.04em; }
 .hero-sub { font-family: var(--head); font-size: clamp(1.5rem, 3.6vw, 3rem); line-height: 1.15; letter-spacing: -.015em; margin-top: 1.2rem; }
 .hero-sub em { font-style: normal; color: var(--red); }
-.hero-lede { margin-top: 1.2rem; max-width: 46rem; color: var(--g200); font-size: 1.125rem; }
+.hero-lede { margin-top: 1.4rem; max-width: none; color: var(--g200); font-size: 1.125rem; }
 .badge { display: inline-block; margin-bottom: 1.4rem; padding: .4rem .85rem; border-radius: 8px; background: var(--g800); color: var(--white); font-size: .875rem; line-height: 1.4; }
 .hero .btn-solid { background: var(--white); color: var(--black); }
 .hero .btn-solid:hover { background: var(--g200); }
-.hero .btn-line { border-color: var(--g600); background: var(--black); }
-.hero .btn-line:hover { border-color: var(--white); }
-.hero-actions { display: flex; flex-wrap: wrap; gap: .7rem; margin-top: 1.6rem; }
 .stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; max-width: 46rem; }
 .stat { border: 1px solid var(--g800); border-radius: var(--radius); padding: 1.3rem 1.4rem; background: #0b0b0b; }
 .stat dt { font-size: 1rem; color: var(--g200); }
@@ -259,8 +253,6 @@ pre { margin: 0; padding: 1.2rem; font-family: var(--mono); font-size: .875rem; 
   br.wide { display: none; }
   .cards { grid-template-columns: minmax(0, 1fr); }
   .panel { padding: 1.1rem; }
-  .hero .btn-lg { padding: .65rem .85rem; font-size: .9375rem; }
-  .hero-actions { gap: .5rem; }
   .diagram-wrap { padding: .9rem; }
   .yield { gap: 1.4rem; }
   .yl-sq i { height: 2.6rem; }
