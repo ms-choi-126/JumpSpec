@@ -51,7 +51,9 @@ button { font: inherit; color: inherit; }
 .nav-links a:hover { color: var(--white); }
 .nav .btn-solid { background: var(--white); color: var(--black); }
 .nav .btn-solid:hover { background: var(--g200); }
-.nav-cta { margin-left: auto; display: flex; gap: .4rem; }
+.nav-cta { margin-left: auto; display: flex; align-items: center; gap: 1.25rem; }
+.nav-out { font-family: var(--head); font-size: .9375rem; color: var(--g200); text-decoration: none; white-space: nowrap; }
+.nav-out:hover { color: var(--white); }
 
 /* hero */
 .hero { padding-bottom: clamp(1rem, 3vw, 2rem); }
@@ -214,7 +216,7 @@ svg text { font-family: var(--body); }
 svg text.m { font-family: var(--mono); }
 
 /* release and citation */
-.cards { margin-top: 2.5rem; display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 1rem; }
+.cards { margin-top: 2.5rem; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
 .card { border: 1px solid var(--g800); padding: 1.4rem; text-decoration: none; display: flex; flex-direction: column; gap: .6rem; min-height: 12rem; transition: border-color .15s; }
 .card:hover { border-color: var(--g400); }
 .card-main { background: var(--red); border-color: var(--red); }
@@ -246,6 +248,7 @@ pre { margin: 0; padding: 1.1rem; font-family: var(--mono); font-size: .875rem; 
 @media (max-width: 720px) {
   br.wide { display: none; }
   .nav-links { display: none; }
+  .nav-out .wide { display: none; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.4rem 1rem; }
   .stat .num { font-size: 2.3rem; }
   .stat dt { font-size: .8125rem; }
