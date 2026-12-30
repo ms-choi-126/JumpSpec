@@ -189,10 +189,10 @@ index 4c3864b0..fac84f5e 100644
      )
 diff --git a/python/sglang/srt/speculative/jumpspec_checkpoint.py b/python/sglang/srt/speculative/jumpspec_checkpoint.py
 new file mode 100644
-index 00000000..9d0a84f3
+index 00000000..04b61873
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_checkpoint.py
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,140 @@
 +"""On-disk format of a JumpSpec adapter.
 +
 +An adapter is a folder with ``jumpspec_config.json`` and ``model.safetensors``. It
@@ -316,6 +316,8 @@ index 00000000..9d0a84f3
 +        prefix = name.removesuffix(".lora_a")
 +        _, layer, module = prefix.split(".", 2)
 +        layer_id = int(layer)
++        if prefix != f"layers.{layer_id}.{module}":
++            raise ValueError(f"JumpSpec tensor {name} is not named layers.N.*.")
 +        if not config.draft_start_layer <= layer_id < config.num_hidden_layers:
 +            raise ValueError(f"JumpSpec tensor {name} is outside the draft layers.")
 +        a, b = take(name), take(f"{prefix}.lora_b")
@@ -333,10 +335,10 @@ index 00000000..9d0a84f3
 +    )
 diff --git a/python/sglang/srt/speculative/jumpspec_config.py b/python/sglang/srt/speculative/jumpspec_config.py
 new file mode 100644
-index 00000000..37f8a86c
+index 00000000..a653b9ff
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_config.py
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,132 @@
 +"""Launch-time configuration of JumpSpec speculative decoding."""
 +
 +from __future__ import annotations
@@ -463,6 +465,8 @@ index 00000000..37f8a86c
 +        "--enable-torch-compile": cfg.enable_torch_compile,
 +        "ReplaySSM": cfg.enable_linear_replayssm or cfg.enable_linear_replayssm_spec,
 +        "--enable-return-hidden-states": cfg.enable_return_hidden_states,
++        "layer offloading": cfg.cpu_offload_gb > 0 or cfg.offload_group_size > 0,
++        "--rl-on-policy-target": cfg.rl_on_policy_target is not None,
 +    }
 +    rejected = [name for name, is_set in unsupported.items() if is_set]
 +    if rejected:
@@ -653,10 +657,10 @@ index 00000000..b1a1c471
 +    return torch.cat(tokens, dim=1)
 diff --git a/python/sglang/srt/speculative/jumpspec_model.py b/python/sglang/srt/speculative/jumpspec_model.py
 new file mode 100644
-index 00000000..9c181898
+index 00000000..f450fc59
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_model.py
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,373 @@
 +"""The JumpSpec draft pass: the target's final layers, started from its own state.
 +
 +``StartStateCapture`` keeps the residual stream entering layer L of every row the
@@ -1028,7 +1032,8 @@ index 00000000..9c181898
 +            bonus_tokens=self._bonus_tokens[:batch_size],
 +        )
 +        self._drafts[:batch_size].copy_(drafts)
-+        return LogitsProcessorOutput(next_token_logits=logits)
++        # A graph keeps what it returns, and nothing reads the draft logits.
++        return LogitsProcessorOutput(next_token_logits=None)
 diff --git a/python/sglang/srt/speculative/jumpspec_worker_v2.py b/python/sglang/srt/speculative/jumpspec_worker_v2.py
 new file mode 100644
 index 00000000..731e8172

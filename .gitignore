@@ -2,3 +2,5 @@
 __pycache__/
 *.pyc
 *.egg-info/
+sglang-jumpspec-install/
+vllm-jumpspec-install/

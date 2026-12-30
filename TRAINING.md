@@ -63,7 +63,7 @@ and continues at 0.7 times the learning rate. It stops after three such returns.
 
 ## 3. Serve
 
-`RUN/adapter` is the folder that the SGLang integration reads (`sglang/jumpspec.patch`):
+`RUN/adapter` is the folder that the SGLang integration reads (`integrations/sglang/jumpspec.patch`):
 
 ```bash
 python -m sglang.launch_server --model-path Qwen/Qwen3.8-27B \

@@ -1,0 +1,3427 @@
+diff --git a/.buildkite/test_areas/spec_decode.yaml b/.buildkite/test_areas/spec_decode.yaml
+index b75e582..bbd7272 100644
+--- a/.buildkite/test_areas/spec_decode.yaml
++++ b/.buildkite/test_areas/spec_decode.yaml
+@@ -18,6 +18,7 @@ steps:
+     - vllm/models/hy_v4/nvidia/dfly_speculator.py
+     - vllm/models/hy_v4/common/
+     - vllm/models/hy_v4_flash/
++    - vllm/models/qwen3_5/
+     - vllm/models/qwen4_exp/
+     - vllm/platforms/
+     - vllm/sampling_params.py
+diff --git a/docs/features/speculative_decoding/README.md b/docs/features/speculative_decoding/README.md
+index 7ca649d..40f107d 100644
+--- a/docs/features/speculative_decoding/README.md
++++ b/docs/features/speculative_decoding/README.md
+@@ -13,6 +13,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods
+ - [DSpine](#dspine)
+ - [Multi-Token Prediction (MTP)](mtp.md)
+ - [DFly](dfly.md)
++- [JumpSpec](jumpspec.md)
+ - [Single- and Double-Forward Drafting](single_forward.md)
+ - [Hierarchical LM Head (Experimental)](hierarchical_lm_head.md)
+ - [Draft Model](draft_model.md)
+@@ -34,6 +35,7 @@ depend on your model family, traffic pattern, hardware, and sampling settings.
+ | --- | --- | --- | --- |
+ | EAGLE | High gain | Medium to high gain | Strong general-purpose model-based method. |
+ | MTP | High gain | Medium to high gain | Best when the target model has native MTP support. |
++| JumpSpec | High gain | Medium gain | Drafts with the target's own final layers. Needs an adapter trained for the target. |
+ | Draft model | High gain | Medium gain | Needs a separate draft model. |
+ | N-gram | Low to medium gain | Medium gain | Lightweight and easy to enable. |
+ | Suffix decoding | Low to medium gain | Medium gain | No extra draft model; matches against prior responses too. |
+diff --git a/docs/features/speculative_decoding/jumpspec.md b/docs/features/speculative_decoding/jumpspec.md
+new file mode 100644
+index 0000000..c1cb116
+--- /dev/null
++++ b/docs/features/speculative_decoding/jumpspec.md
+@@ -0,0 +1,61 @@
++# JumpSpec
++
++JumpSpec drafts with the target model's own final layers. A draft pass starts from
++the target's hidden state at the last accepted token, runs only the layers from
++`draft_start_layer` on, and predicts all draft tokens at once. A small LoRA adapter
++turns these layers into a drafter, and a refinement head then picks one token per
++position given the token before it. The target's weights are not changed or copied,
++and the draft pass has no KV cache of its own.
++
++## Usage
++
++`model` is a JumpSpec adapter, a folder or Hub repo with `jumpspec_config.json` and
++`model.safetensors`. It must be trained for the target you serve: vLLM compares the
++layer count, the hidden size and the LM head with those of the adapter's target and
++refuses to start if they differ. To download it to another folder, set
++`"draft_load_config": {"download_dir": "<folder>"}`.
++
++For a dense target:
++
++```bash
++vllm serve <target> \
++    --speculative-config '{"method": "jumpspec", "model": "<adapter>"}'
++```
++
++For a hybrid Qwen3.5 target:
++
++```bash
++vllm serve <target> \
++    --language-model-only \
++    --no-enable-prefix-caching \
++    --speculative-config '{"method": "jumpspec", "model": "<adapter>"}'
++```
++
++`num_speculative_tokens` defaults to the adapter's block size, the number of tokens
++it was trained to draft. Smaller values are allowed, larger ones are not.
++
++Drafts are always greedy. Verification is unchanged, so outputs follow the target
++model at any temperature.
++
++## Supported configurations
++
++| | Supported |
++| --- | --- |
++| Targets | `Qwen3ForCausalLM`, `Qwen3_5ForConditionalGeneration` with text input |
++| Precision | Unquantized `bfloat16` |
++| Devices | One NVIDIA GPU |
++| Prefix caching | Dense targets only |
++| `num_speculative_tokens` | Up to the block size, and at most 15 on hybrid targets |
++
++vLLM refuses to start with an unsupported setting and names what to change. This
++includes parallelism over several GPUs, request LoRA, KV transfer and offloading, CPU
++offloading, ReplaySSM, watermarking, adaptive verification and rejection sampling
++methods other than `standard`.
++
++The adapter's weights cannot be updated in a running server. When the target's weights
++are updated, the adapter is kept, but it was trained for the old weights and may accept
++fewer tokens.
++
++Measure acceptance and latency on your own workload with the
++[acceptance metrics](acceptance_metrics.md) and the
++[benchmark CLI](../../benchmarking/cli.md).
+diff --git a/tests/kernels/mamba/test_causal_conv1d.py b/tests/kernels/mamba/test_causal_conv1d.py
+index 0a9d8c0..521a594 100644
+--- a/tests/kernels/mamba/test_causal_conv1d.py
++++ b/tests/kernels/mamba/test_causal_conv1d.py
+@@ -411,6 +411,40 @@ def test_causal_conv1d_update_ragged_varlen(
+         assert torch.equal(state[entry], ref_state[entry])
+ 
+ 
++@pytest.mark.parametrize("width", [4, 7])
++@pytest.mark.parametrize("q_lens_cfg", [[5, 5, 5], [3, 1, 0, 4, 2]])
++@pytest.mark.skipif(
++    current_platform.is_cpu(),
++    reason="CPU kernel for causal_conv1d_update always stores its state.",
++)
++def test_causal_conv1d_update_without_storing_the_state(q_lens_cfg, width):
++    """A draft pass reads the window and must leave it to the target."""
++    inputs, state = _create_ragged_varlen_inputs(
++        q_lens_cfg, 2048, width, True, True, torch.bfloat16
++    )
++    x = inputs.pop("x")
++    before = state.clone()
++
++    actual = causal_conv1d_update(
++        x.clone(), conv_state=state, update_state=False, **inputs
++    )
++    assert torch.equal(state, before)
++
++    expected = causal_conv1d_update(x.clone(), conv_state=state, **inputs)
++    assert not torch.equal(state, before)
++    assert torch.equal(actual, expected)
++
++
++@pytest.mark.skipif(not current_platform.is_cpu(), reason="CPU kernel dispatch")
++def test_causal_conv1d_update_on_cpu_refuses_to_keep_the_state():
++    """The CPU kernels drop unknown keywords, which would lose the flag."""
++    inputs, state = _create_ragged_varlen_inputs(
++        [1, 1], 64, 4, False, True, torch.bfloat16
++    )
++    with pytest.raises(NotImplementedError, match="update_state=False"):
++        causal_conv1d_update(conv_state=state, update_state=False, **inputs)
++
++
+ def _create_ragged_varlen_inputs(
+     q_lens_cfg, dim, width, has_bias, silu_activation, itype
+ ):
+diff --git a/tests/kernels/mamba/test_gdn_fused_mtp.py b/tests/kernels/mamba/test_gdn_fused_mtp.py
+index 17d5575..f294b1b 100644
+--- a/tests/kernels/mamba/test_gdn_fused_mtp.py
++++ b/tests/kernels/mamba/test_gdn_fused_mtp.py
+@@ -30,6 +30,7 @@ from tests.v1.attention.utils import (  # noqa: E402
+     create_vllm_config,
+ )
+ from vllm.config import SpeculativeConfig, set_current_vllm_config  # noqa: E402
++from vllm.config.compilation import CUDAGraphMode  # noqa: E402
+ from vllm.forward_context import set_forward_context  # noqa: E402
+ from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn  # noqa: E402
+ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (  # noqa: E402
+@@ -57,6 +58,8 @@ from vllm.utils.torch_utils import _encode_layer_name  # noqa: E402
+ from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
+     GDNAttentionMetadata,
+     GDNAttentionMetadataBuilder,
++    check_read_only_spec,
++    read_only_spec_metadata,
+ )
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
+ from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
+@@ -459,6 +462,189 @@ def test_fused_model_path_matches_reference(
+     )
+ 
+ 
++class _ReadOnlyCase:
++    """One GDN layer over random states, for passes from the committed state."""
++
++    def __init__(self, kernel: str, num_spec: int) -> None:
++        # The layer would fall back to the Triton kernel without a word.
++        if kernel == "cuda" and not qwen_gdn_linear_attn.supports_fused_mtp_decode():
++            pytest.skip("fused GDN decode MTP op is not built")
++        torch.manual_seed(2)
++        self.device = torch.device("cuda")
++        self.width = num_spec + 1
++        # Offsets that read the first, an inner and the last state column.
++        self.num_accepted = [1, 2, self.width]
++        self.config = _make_vllm_config()
++        self.config.speculative_config = SpeculativeConfig(
++            method="ngram", num_speculative_tokens=num_spec
++        )
++        self.config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
++        self.builder = GDNAttentionMetadataBuilder(
++            kv_cache_spec=MambaSpec(
++                block_size=BLOCK_SIZE, shapes=((16, 64),), dtypes=(torch.float16,)
++            ),
++            layer_names=[PREFIX],
++            vllm_config=self.config,
++            device=self.device,
++        )
++        conv_shape, state_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
++            1, H, HV, K, V, CONV_KERNEL, num_spec
++        )
++        pool_size = len(self.num_accepted) * self.width + 1
++        self.layer = _build_layer(
++            self.config,
++            0.05 * self._randn(pool_size, *conv_shape),
++            0.01 * self._randn(pool_size, *state_shape, dtype=torch.float32),
++            0.1 * self._randn(HV, dtype=torch.float32),
++            0.1 * self._randn(HV),
++            0.1 * self._randn(CONV_DIM, 1, CONV_KERNEL),
++            self._randn(V, dtype=torch.float32),
++            "silu",
++        )
++        self.layer.gdn_decode_kernel = kernel
++
++    def _randn(self, *shape: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
++        return torch.randn(shape, dtype=dtype, device=self.device)
++
++    def inputs(self, num_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
++        num_tokens = len(self.num_accepted) * num_rows
++        return (
++            0.1 * self._randn(num_tokens, CONV_DIM + HV * V),
++            0.1 * self._randn(num_tokens, 2 * HV),
++        )
++
++    def metadata(
++        self, num_rows: int, num_accepted: list[int] | None = None
++    ) -> GDNAttentionMetadata:
++        num_reqs = len(self.num_accepted)
++        common = create_common_attn_metadata(
++            BatchSpec(
++                seq_lens=[self.width * BLOCK_SIZE] * num_reqs,
++                query_lens=[num_rows] * num_reqs,
++            ),
++            BLOCK_SIZE,
++            self.device,
++            arange_block_indices=True,
++        )
++        common.block_table_tensor.add_(1)
++        with set_current_vllm_config(self.config):
++            return self.builder.build(
++                common_prefix_len=0,
++                common_attn_metadata=common,
++                num_accepted_tokens=torch.tensor(
++                    num_accepted or self.num_accepted,
++                    dtype=torch.int32,
++                    device=self.device,
++                ),
++                num_decode_draft_tokens_cpu=torch.full((num_reqs,), num_rows - 1),
++            )
++
++    def run(
++        self,
++        metadata: GDNAttentionMetadata,
++        mixed_qkvz: torch.Tensor,
++        ba: torch.Tensor,
++        out: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        if out is None:
++            out = self._randn(mixed_qkvz.shape[0], HV, V)
++        context = types.SimpleNamespace(
++            attn_metadata={PREFIX: metadata}, no_compile_layers={PREFIX: self.layer}
++        )
++        with patch.object(
++            qwen_gdn_linear_attn, "get_forward_context", return_value=context
++        ):
++            # The convolution overwrites its input.
++            torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
++                mixed_qkvz.clone(), ba, out, layer_name=_encode_layer_name(PREFIX)
++            )
++        return out
++
++    def snapshot(self) -> list[torch.Tensor]:
++        return [state.clone() for state in self.layer.kv_cache]
++
++    def assert_state_is(self, snapshot: list[torch.Tensor]) -> None:
++        for state, before in zip(self.layer.kv_cache, snapshot, strict=True):
++            assert torch.equal(state, before)
++
++
++@pytest.mark.parametrize("kernel", ["cuda", "triton"])
++@pytest.mark.parametrize("num_spec,num_rows", [(3, 1), (3, 3), (15, 15)])
++@torch.inference_mode()
++def test_read_only_pass_keeps_every_state(
++    kernel: str, num_spec: int, num_rows: int
++) -> None:
++    """A draft pass gives the outputs of a storing pass, bit for bit, and leaves the
++    convolution windows and recurrent states bit for bit as the target wrote them."""
++    case = _ReadOnlyCase(kernel, num_spec)
++    # A target pass first, so that every column holds a state of its own.
++    with set_current_vllm_config(case.config):
++        case.run(case.metadata(case.width), *case.inputs(case.width))
++        before = case.snapshot()
++        inputs = case.inputs(num_rows)
++
++        actual = case.run(read_only_spec_metadata(case.metadata(num_rows)), *inputs)
++        case.assert_state_is(before)
++
++        expected = case.run(case.metadata(num_rows), *inputs)
++    assert torch.equal(actual, expected)
++    # The storing pass does change both, so the comparison above means something.
++    for state, snapshot in zip(case.layer.kv_cache, before, strict=True):
++        assert not torch.equal(state, snapshot)
++
++
++@pytest.mark.parametrize("kernel", ["cuda", "triton"])
++@torch.inference_mode()
++def test_block_as_wide_as_the_table_overwrites_the_committed_state(
++    kernel: str,
++) -> None:
++    """Why `check_read_only_spec` refuses it: the kernels do not."""
++    case = _ReadOnlyCase(kernel, NUM_SPEC)
++    metadata = case.metadata(case.width)
++    with pytest.raises(ValueError, match="at most 3"):
++        read_only_spec_metadata(metadata)
++
++    before = case.snapshot()
++    with (
++        set_current_vllm_config(case.config),
++        patch("vllm.v1.attention.backends.gdn_attn.check_read_only_spec"),
++    ):
++        case.run(read_only_spec_metadata(metadata), *case.inputs(case.width))
++    assert not torch.equal(case.layer.kv_cache[1], before[1])
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA graph capture")
++@pytest.mark.parametrize("kernel", ["cuda", "triton"])
++@torch.inference_mode()
++def test_read_only_pass_replays_with_new_metadata(kernel: str) -> None:
++    """A captured pass follows the metadata rebuilt into the builder's buffers."""
++    case = _ReadOnlyCase(kernel, NUM_SPEC)
++    mixed_qkvz, ba = case.inputs(NUM_SPEC)
++    out = torch.empty(mixed_qkvz.shape[0], HV, V, dtype=torch.bfloat16, device="cuda")
++
++    with set_current_vllm_config(case.config):
++        metadata = case.metadata(NUM_SPEC, [1, 1, 1])
++        assert (
++            metadata.spec_state_indices_tensor.data_ptr()
++            == case.builder.spec_state_indices_tensor.data_ptr()
++        )
++        case.run(read_only_spec_metadata(metadata), mixed_qkvz, ba, out)  # compile
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            case.run(read_only_spec_metadata(metadata), mixed_qkvz, ba, out)
++
++        case.run(case.metadata(case.width), *case.inputs(case.width))
++        before = case.snapshot()
++        metadata = case.metadata(NUM_SPEC)
++        check_read_only_spec(metadata)
++        graph.replay()
++        torch.accelerator.synchronize()
++        case.assert_state_is(before)
++
++        expected = case.run(read_only_spec_metadata(metadata), mixed_qkvz, ba)
++    assert torch.equal(out, expected)
++
++
+ @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
+ @pytest.mark.parametrize(
+     "use_replayssm,query_lens,activation",
+diff --git a/tests/model_executor/model_loader/test_weight_checksum.py b/tests/model_executor/model_loader/test_weight_checksum.py
+index f83bd5b..853a07e 100644
+--- a/tests/model_executor/model_loader/test_weight_checksum.py
++++ b/tests/model_executor/model_loader/test_weight_checksum.py
+@@ -16,6 +16,8 @@ from vllm.model_executor.model_loader.weight_checksum import (
+     zero_weights,
+ )
+ from vllm.v1.worker import weight_checker as worker_weight_checker
++from vllm.v1.worker.gpu.spec_decode.jumpspec.config import JumpSpecSpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
+ from vllm.v1.worker.gpu_worker import Worker
+ 
+ pytestmark = pytest.mark.cpu_test
+@@ -105,6 +107,7 @@ def _make_worker(
+     spec: str = "resident",
+     pp_size: int = 1,
+     draft_updates: bool = True,
++    speculator_config: type[SpeculatorConfig] = SpeculatorConfig,
+     parallel_config: ParallelConfig | None = None,
+ ) -> Worker:
+     worker = object.__new__(Worker)
+@@ -115,7 +118,9 @@ def _make_worker(
+         None
+         if spec == "none"
+         else SimpleNamespace(
+-            draft_model_config=object(), prefill_context_kv_only=spec == "kv_only"
++            draft_model_config=object(),
++            prefill_context_kv_only=spec == "kv_only",
++            speculator_config=speculator_config,
+         )
+     )
+     worker.model_runner = SimpleNamespace(
+@@ -142,6 +147,12 @@ _RESIDENT = "resident speculative draft model"
+         ("draft", False, {"pp_size": 2}, None),
+         ("draft", True, {"pp_size": 2}, "pipeline parallelism"),
+         ("both", True, {"draft_updates": False}, "supports draft weight updates"),
++        (
++            "draft",
++            True,
++            {"speculator_config": JumpSpecSpeculatorConfig},
++            "supports draft weight updates",
++        ),
+         ("draft", True, {"derived": True}, "derived weights"),
+     ],
+     ids=[
+@@ -153,6 +164,7 @@ _RESIDENT = "resident speculative draft model"
+         "pp-checksum-ok",
+         "pp-reset",
+         "no-draft-updates",
++        "draft-shares-target-weights",
+         "derived-weights",
+     ],
+ )
+diff --git a/tests/v1/attention/test_gdn_read_only_spec.py b/tests/v1/attention/test_gdn_read_only_spec.py
+new file mode 100644
+index 0000000..89191e8
+--- /dev/null
++++ b/tests/v1/attention/test_gdn_read_only_spec.py
+@@ -0,0 +1,145 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""GDN metadata of a pass that starts from the committed state and stores nothing.
++
++The spec kernels read the state slot of column `num_accepted_tokens - 1` and store the
++state after row `t` into the slot of column `t`, unless it is the null block. The
++kernels themselves are covered on a GPU in tests/kernels/mamba/test_gdn_fused_mtp.py.
++"""
++
++from typing import Literal
++
++import pytest
++import torch
++
++from tests.v1.attention.utils import (
++    BatchSpec,
++    create_common_attn_metadata,
++    create_vllm_config,
++)
++from vllm.config import SpeculativeConfig
++from vllm.config.compilation import CUDAGraphMode
++from vllm.v1.attention.backends.gdn_attn import (
++    GDNAttentionMetadata,
++    GDNAttentionMetadataBuilder,
++    check_read_only_spec,
++    read_only_spec_metadata,
++)
++from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
++from vllm.v1.kv_cache_interface import MambaSpec
++
++BLOCK_SIZE = 16
++NUM_SPEC = 3
++WIDTH = NUM_SPEC + 1
++DEVICE = torch.device("cpu")
++
++
++@pytest.mark.parametrize("num_rows", [1, NUM_SPEC])
++def test_rows_cannot_reach_the_committed_slot(num_rows):
++    """A block narrower than the table finds only null slots to store to."""
++    num_accepted = [1, 2, WIDTH]
++    metadata = _build(num_rows, num_accepted)
++    table = metadata.spec_state_indices_tensor
++    accepted = metadata.num_accepted_tokens
++    assert table is not None and accepted is not None
++    before = table.clone(), accepted.clone()
++
++    read_only = read_only_spec_metadata(metadata)
++
++    slots, read_from = read_only.spec_recurrence_slots
++    assert slots is not None and read_from is not None
++    assert torch.all(slots[:, :num_rows] == NULL_BLOCK_ID)
++    committed = [int(table[i, n - 1]) for i, n in enumerate(num_accepted)]
++    assert NULL_BLOCK_ID not in committed
++    assert [int(slots[i, n - 1]) for i, n in enumerate(read_from)] == committed
++
++    # The convolution still needs the real slots and offsets, and the next target
++    # pass the untouched builder buffers.
++    assert read_only.is_read_only
++    assert read_only.spec_state_indices_tensor is table
++    assert read_only.num_accepted_tokens is accepted
++    assert not metadata.is_read_only
++    assert metadata.spec_recurrence_slots == (table, accepted)
++    assert torch.equal(table, before[0])
++    assert torch.equal(accepted, before[1])
++
++
++def test_padding_requests_stay_null():
++    metadata = _build(NUM_SPEC, [2, 3], num_padding=2)
++    slots, _ = read_only_spec_metadata(metadata).spec_recurrence_slots
++    assert slots is not None and slots.shape == (4, WIDTH)
++    assert torch.all(slots[2:] == NULL_BLOCK_ID)
++
++
++def test_block_as_wide_as_the_table_is_refused():
++    """Row `WIDTH - 1` would store the draft's state over the committed one."""
++    _assert_refused(_build(WIDTH, [1, 2]), "at most 3")
++
++
++def test_rows_classified_as_prefill_or_decode_are_refused():
++    """Those paths start from the slot of column 0 and store the final state."""
++    match = "every row on the speculative path"
++    # No draft counts, or only the -1 that marks a request without drafts.
++    _assert_refused(_build(NUM_SPEC, [1, 2], draft_tokens=None), match)
++    _assert_refused(_build(NUM_SPEC, [1, 2], draft_tokens=[-1, -1]), match)
++    _assert_refused(_build(1, [1, 2], draft_tokens=None), match)
++    # One request of the batch is enough.
++    _assert_refused(_build(NUM_SPEC, [1, 2], draft_tokens=[2, -1]), match)
++
++
++def test_ragged_batch_is_refused():
++    _assert_refused(_build([3, 2], [1, 2]), "same number of rows")
++
++
++def _assert_refused(metadata: GDNAttentionMetadata, match: str) -> None:
++    for check in (check_read_only_spec, read_only_spec_metadata):
++        with pytest.raises(ValueError, match=match):
++            check(metadata)
++
++
++def _build(
++    num_rows: int | list[int],
++    num_accepted: list[int],
++    draft_tokens: list[int] | None | Literal["all"] = "all",
++    num_padding: int = 0,
++) -> GDNAttentionMetadata:
++    num_reqs = len(num_accepted)
++    rows = [num_rows] * num_reqs if isinstance(num_rows, int) else num_rows
++    if draft_tokens == "all":
++        draft_tokens = [n - 1 for n in rows]
++    padding = [0] * num_padding
++    common = create_common_attn_metadata(
++        BatchSpec(seq_lens=[64] * num_reqs + padding, query_lens=rows + padding),
++        BLOCK_SIZE,
++        DEVICE,
++        arange_block_indices=True,
++    )
++    common.block_table_tensor.add_(1)
++    common.block_table_tensor[num_reqs:] = NULL_BLOCK_ID
++    return _builder().build(
++        0,
++        common,
++        torch.tensor(num_accepted + [1] * num_padding, dtype=torch.int32),
++        None
++        if draft_tokens is None
++        else torch.tensor(draft_tokens + [-1] * num_padding, dtype=torch.int32),
++    )
++
++
++def _builder() -> GDNAttentionMetadataBuilder:
++    vllm_config = create_vllm_config(
++        model_name="Qwen/Qwen3.5-0.8B", block_size=BLOCK_SIZE
++    )
++    vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
++    vllm_config.speculative_config = SpeculativeConfig(
++        method="ngram", num_speculative_tokens=NUM_SPEC
++    )
++    vllm_config.cache_config.enable_prefix_caching = False
++    return GDNAttentionMetadataBuilder(
++        kv_cache_spec=MambaSpec(
++            block_size=BLOCK_SIZE, shapes=((16, 64),), dtypes=(torch.float16,)
++        ),
++        layer_names=["layer.0"],
++        vllm_config=vllm_config,
++        device=DEVICE,
++    )
+diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
+index 1e7f0e9..e0695f9 100644
+--- a/tests/v1/core/test_scheduler.py
++++ b/tests/v1/core/test_scheduler.py
+@@ -4024,6 +4024,41 @@ def test_spec_decode_padding_resumed_request_without_running_requests():
+     assert out.scheduled_spec_decode_tokens[resumed.request_id] == [-1] * num_spec
+ 
+ 
++def test_spec_decode_padding_dropped_when_prefill_threshold_clips():
++    """A padded request longer than the prefill threshold takes its one token."""
++    scheduler = create_scheduler(
++        num_speculative_tokens=3,
++        long_prefill_token_threshold=2,
++        use_kv_connector=mock_kv(matched_tokens=32, is_async=False),
++    )
++    # The threshold applies only when several requests share the budget.
++    requests = create_requests(num_requests=2, num_tokens=33, max_tokens=16)
++    for request in requests:
++        scheduler.add_request(request)
++    out = scheduler.schedule()
++
++    assert list(out.num_scheduled_tokens.values()) == [1, 1]
++    assert not out.scheduled_spec_decode_tokens
++
++
++def test_spec_decode_padding_skipped_for_one_token_prompt():
++    """A one-token prompt with nothing computed runs as a prefill, so placeholders
++    beside it would count as prompt tokens in a recurrent state."""
++    scheduler = create_scheduler(num_speculative_tokens=3)
++    (running,) = create_requests(num_requests=1, num_tokens=33, max_tokens=16)
++    (one_token,) = create_requests(num_requests=1, num_tokens=1, req_ids=["one"])
++
++    scheduler.add_request(running)
++    _model_output(scheduler, scheduler.schedule(), [[100]])
++    scheduler.update_draft_token_ids(DraftTokenIds([running.request_id], [[1, 2, 3]]))
++    scheduler.add_request(one_token)
++    out = scheduler.schedule()
++
++    assert out.scheduled_spec_decode_tokens[running.request_id] == [1, 2, 3]
++    assert out.num_scheduled_tokens["one"] == 1
++    assert "one" not in out.scheduled_spec_decode_tokens
++
++
+ def test_spec_decode_padding_skipped_for_diffusion():
+     """Diffusion spec tokens are the fixed-size denoising canvas, not
+     rejectable drafts: a first-decode-step request must keep its 1-token span
+diff --git a/tests/v1/spec_decode/test_jumpspec.py b/tests/v1/spec_decode/test_jumpspec.py
+new file mode 100644
+index 0000000..51f38b5
+--- /dev/null
++++ b/tests/v1/spec_decode/test_jumpspec.py
+@@ -0,0 +1,666 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""JumpSpec's adapter format, launch checks and refinement head, and end-to-end
++decoding with an untrained adapter."""
++
++import json
++import math
++from pathlib import Path
++
++import pytest
++import torch
++import torch.nn.functional as F
++from safetensors.torch import load_file, save_file
++from transformers import PreTrainedConfig, Qwen3_5Config, Qwen3Config
++
++from tests.config_utils import create_test_model_config, create_test_vllm_config
++from tests.models.utils import check_logprobs_close
++from vllm.config import (
++    CacheConfig,
++    CompilationConfig,
++    KVTransferConfig,
++    LoadConfig,
++    LoRAConfig,
++    OffloadConfig,
++    ParallelConfig,
++    SpeculativeConfig,
++    VllmConfig,
++    set_current_vllm_config,
++)
++from vllm.config.compilation import CompilationMode, CUDAGraphMode
++from vllm.forward_context import ForwardContext, get_forward_context
++from vllm.model_executor.model_loader.utils import initialize_model
++from vllm.platforms import current_platform
++from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
++from vllm.v1.kv_cache_interface import KVCacheConfig
++from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
++from vllm.v1.worker.gpu.block_table import BlockTables
++from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
++from vllm.v1.worker.gpu.input_batch import InputBatch
++from vllm.v1.worker.gpu.model_states import init_model_state
++from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
++from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import (
++    CONFIG_NAME,
++    WEIGHTS_NAME,
++    JumpSpecHeadConfig,
++    load_jumpspec_checkpoint,
++    resolve_jumpspec_path,
++)
++from vllm.v1.worker.gpu.spec_decode.jumpspec.config import JumpSpecSpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.jumpspec.head import JumpSpecHead
++from vllm.v1.worker.gpu.spec_decode.jumpspec.speculator import JumpSpecSpeculator
++
++HIDDEN, VOCAB, RANK, MESSAGE, TOP_K = 24, 50, 12, 8, 6
++NUM_CHECKS = 16
++SIZES = dict(
++    vocab_size=VOCAB,
++    hidden_size=HIDDEN,
++    intermediate_size=32,
++    num_hidden_layers=4,
++    num_attention_heads=4,
++    num_key_value_heads=2,
++    head_dim=6,
++)
++
++# --- Adapter format ---
++
++
++def test_adapter_round_trip(tmp_path):
++    tensors = _write_adapter(tmp_path)
++    adapter = load_jumpspec_checkpoint(str(tmp_path))
++
++    assert adapter.config.draft_start_layer == 2
++    assert {layer for layer, _ in adapter.lora} == {2, 3}
++    factors = adapter.lora[3, "self_attn.q_proj"]
++    assert torch.equal(factors.a, tensors["layers.3.self_attn.q_proj.lora_a"])
++    assert torch.equal(factors.b, tensors["layers.3.self_attn.q_proj.lora_b"])
++    assert torch.equal(adapter.slot_embed, tensors["slot_embed"])
++    assert adapter.head["basis.values"].dtype == torch.float64
++
++
++@pytest.mark.parametrize(
++    "tensors,config,match",
++    [
++        ({"extra": torch.zeros(1)}, {}, "unknown tensors"),
++        ({"layers.03.mlp.up_proj.lora_a": torch.zeros(1)}, {}, "unknown tensors"),
++        ({"slot_embed": None}, {}, "no tensor slot_embed"),
++        ({"slot_embed": torch.zeros(1, HIDDEN)}, {}, "slot_embed has shape"),
++        ({"layers.3.mlp.up_proj.lora_b": None}, {}, "no tensor layers.3.mlp.up_proj"),
++        ({"layers.0.mlp.up_proj.lora_a": torch.zeros(2, 2)}, {}, "outside the draft"),
++        ({}, {"format_version": 2}, "format_version 2"),
++        ({}, {"draft_start_layer": 4}, "draft_start_layer 4"),
++        ({}, {"block_size": 0}, "block_size 0"),
++        ({}, {"lora_rank": 3}, "do not have rank 3"),
++        ({}, {"unknown_field": 1}, "unknown_field"),
++    ],
++)
++def test_malformed_adapters_are_refused(tmp_path, tensors, config, match):
++    _write_adapter(tmp_path)
++    weights = load_file(tmp_path / WEIGHTS_NAME) | tensors
++    weights = {name: tensor for name, tensor in weights.items() if tensor is not None}
++    save_file(weights, tmp_path / WEIGHTS_NAME)
++    path = tmp_path / CONFIG_NAME
++    path.write_text(json.dumps(json.loads(path.read_text()) | config))
++    with pytest.raises(ValueError, match=match):
++        load_jumpspec_checkpoint(str(tmp_path))
++
++
++def test_other_folders_are_not_adapters(tmp_path):
++    with pytest.raises(ValueError, match="not a JumpSpec adapter"):
++        resolve_jumpspec_path(str(tmp_path))
++    with pytest.raises(ValueError, match="neither a folder nor a Hub repo id"):
++        resolve_jumpspec_path(str(tmp_path / "missing"))
++
++
++def test_hub_adapter_is_read_from_the_download_dir(monkeypatch, tmp_path):
++    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
++    repo = tmp_path / "models--org--adapter"
++    snapshot = repo / "snapshots" / "0"
++    for folder in (repo / "refs", snapshot):
++        folder.mkdir(parents=True)
++    (repo / "refs" / "v1").write_text("0")
++    _write_adapter(snapshot)
++    load_config = LoadConfig(download_dir=str(tmp_path))
++
++    spec = _spec("org/adapter", revision="v1", draft_load_config=load_config)
++    assert spec.draft_model_config.model == str(snapshot)
++    with pytest.raises(ValueError, match=r"adapter org/adapter \(revision main\)"):
++        _spec("org/adapter", draft_load_config=load_config)
++
++
++# --- Configuration ---
++
++
++def test_number_of_drafts_defaults_to_the_block_size(tmp_path):
++    _write_adapter(tmp_path)
++    spec = _spec(tmp_path)
++    assert spec.num_speculative_tokens == 4
++    assert spec.draft_model_config is not spec.target_model_config
++    assert spec.draft_model_config.model == str(tmp_path)
++    assert spec.target_model_config.model != str(tmp_path)
++    assert spec.speculator_config.hash_factors() == [2]
++
++
++def test_draft_rows_reserve_as_many_kv_slots(tmp_path):
++    vllm_config = _vllm_config(tmp_path, spec={"num_speculative_tokens": 3})
++    assert vllm_config.num_lookahead_tokens == 3
++    assert vllm_config.num_prefill_lookahead_tokens == 1
++    spec = vllm_config.speculative_config
++    assert spec.speculator_config.max_num_draft_seqs(max_num_batched_tokens=42) == 14
++
++
++@pytest.mark.parametrize(
++    "options,target,match",
++    [
++        ({"model": None}, {}, "set `model`"),
++        ({"num_speculative_tokens": 5}, {}, r"1\.\.4"),
++        ({}, {"num_hidden_layers": 5}, "num_hidden_layers=4"),
++        ({}, {"hidden_size": 32}, f"hidden_size={HIDDEN}"),
++        ({"draft_tensor_parallel_size": 2}, {}, "draft_tensor_parallel_size"),
++        ({"draft_decode_context_parallel_size": 2}, {}, "draft_dcp=2"),
++        ({"draft_sample_method": "probabilistic"}, {}, "draft_sample_method"),
++        ({"rejection_sample_method": "fly"}, {}, "rejection_sample_method"),
++        ({"enable_adaptive_verification": True}, {}, "enable_adaptive_verification"),
++        ({"prefill_skip_draft_verification": True}, {}, "prefill_skip_draft"),
++        ({"num_speculative_tokens_per_batch_size": [[1, 4, 2]]}, {}, "per_batch_size"),
++        ({"kv_cache_dtype": "fp8"}, {}, "kv_cache_dtype"),
++        ({"draft_load_config": LoadConfig(load_format="dummy")}, {}, "download_dir"),
++    ],
++)
++def test_speculative_config_is_checked(tmp_path, options, target, match):
++    _write_adapter(tmp_path)
++    with pytest.raises(ValueError, match=match):
++        _spec(tmp_path, _text_config(**target), **options)
++
++
++def _overrides(**hf_overrides):
++    return {"model": {"hf_overrides": hf_overrides}}
++
++
++_UBATCHING = {"ubatch_size": 2, "all2all_backend": "nixl_ep"}
++_KV_TRANSFER = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_both")
++_CPU_OFFLOAD = OffloadConfig(uva={"cpu_offload_gb": 1})
++
++
++@pytest.mark.parametrize(
++    "is_hybrid,settings,change",
++    [
++        (False, _overrides(architectures=["LlamaForCausalLM"]), "Qwen3ForCausalLM"),
++        (False, _overrides(head_dtype="float32"), "head_dtype"),
++        (False, _overrides(layer_scale=True), "layer_scale"),
++        (False, {"model": {"dtype": "float16"}}, "--dtype bfloat16"),
++        (False, {"model": {"quantization": "fp8"}}, "unquantized"),
++        (True, {"model": {"language_model_only": False}}, "--language-model-only"),
++        (False, {"parallel": {"data_parallel_size": 2}}, "one GPU"),
++        (False, {"parallel": _UBATCHING}, "--ubatch-size"),
++        (True, {"cache": {"enable_prefix_caching": True}}, "--no-enable-prefix"),
++        (False, {"cache": {"enable_prefix_caching": True}}, None),
++        (True, {"cache": {"use_replayssm": True}}, "--use-replayssm"),
++        (True, {"block": 16}, "at most 15"),
++        (False, {"block": 16}, None),
++        (False, {"lora_config": LoRAConfig()}, "--enable-lora"),
++        (False, {"kv_transfer_config": _KV_TRANSFER}, "--kv-transfer-config"),
++        (False, {"offload_config": _CPU_OFFLOAD}, "--cpu-offload-gb"),
++    ],
++)
++def test_launch_checks_name_the_setting(
++    monkeypatch, tmp_path, is_hybrid, settings, change
++):
++    monkeypatch.setattr(type(current_platform), "is_cuda", lambda self: True)
++    changes = JumpSpecSpeculatorConfig.unsupported_settings(
++        _vllm_config(tmp_path, is_hybrid, **settings)
++    )
++    assert len(changes) == (change is not None)
++    assert change is None or change in changes[0]
++
++
++def test_launch_checks_cover_the_environment(monkeypatch, tmp_path):
++    vllm_config = _vllm_config(tmp_path, is_hybrid=True)
++    monkeypatch.setattr(type(current_platform), "is_cuda", lambda self: False)
++    assert JumpSpecSpeculatorConfig.unsupported_settings(vllm_config) == [
++        "run on a CUDA device"
++    ]
++    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
++    assert len(JumpSpecSpeculatorConfig.unsupported_settings(vllm_config)) == 2
++
++
++# --- Refinement head ---
++
++
++@pytest.mark.parametrize("num_slots", [1, 5])
++def test_head_walks_the_best_chain(num_slots):
++    head, weight = _head()
++    generator = torch.Generator().manual_seed(1)
++    # More requests than the head scores at once.
++    hidden = torch.randn(70, num_slots, HIDDEN, generator=generator)
++    bonus = torch.randint(0, VOCAB, (70,), generator=generator)
++    logits = F.linear(_norm(hidden.flatten(0, 1)).view_as(hidden), weight)
++
++    drafts = head(hidden, logits, bonus)
++
++    greedy = logits.argmax(-1)
++    assert not torch.equal(drafts, greedy)
++    for request in range(70):
++        sender = int(bonus[request])
++        for slot in range(num_slots):
++            candidates = head.candidates(logits[request, slot][None])[0]
++            refined = _refine(head, hidden[request, slot], sender)
++            scores = weight[candidates] @ refined
++            sender = int(candidates[scores.argmax()])
++            assert drafts[request, slot] == sender
++
++
++def test_untrained_head_returns_the_greedy_draft():
++    head, weight = _head()
++    head.write.zero_()
++    hidden = torch.randn(3, 5, HIDDEN, generator=torch.Generator().manual_seed(1))
++    logits = F.linear(_norm(hidden.flatten(0, 1)).view_as(hidden), weight)
++    drafts = head(hidden, logits, torch.zeros(3, dtype=torch.long))
++    assert torch.equal(drafts, logits.argmax(-1))
++
++
++def test_candidates_start_with_the_argmax_on_ties():
++    head, _ = _head()
++    # Most logits tie, so the argmax may be missing from topk's own choice.
++    logits = torch.randint(
++        0, 2, (200, 3, VOCAB), generator=torch.Generator().manual_seed(1)
++    ).float()
++    candidates = head.candidates(logits)
++    assert torch.equal(candidates[..., 0], logits.argmax(-1))
++    assert (candidates.sort(-1).values.diff(dim=-1) > 0).all()
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        lambda state, weight: weight.copy_(torch.randn_like(weight)),
++        lambda state, weight: weight.add_(0.01 * torch.randn_like(weight)),
++        lambda state, weight: weight[state["basis.check_tokens"][-1]].neg_(),
++        lambda state, weight: state["basis.check_tokens"][-1:].fill_(VOCAB),
++        lambda state, weight: weight.fill_(math.nan),
++    ],
++    ids=["other", "trained_further", "one_row", "larger_vocabulary", "not_finite"],
++)
++def test_adapter_for_another_target_is_refused(change):
++    _head()
++    with pytest.raises(ValueError, match="trained for another target"):
++        _head(change)
++
++
++@pytest.mark.parametrize("name", ["basis.check_tokens", "basis.check_codes"])
++def test_target_check_cannot_be_left_out(name):
++    with pytest.raises(ValueError, match="expected"):
++        _head(lambda state, weight: state.pop(name))
++    with pytest.raises(ValueError, match="has shape"):
++        _head(lambda state, weight: state.update({name: state[name][:0]}))
++
++
++# --- Speculator ---
++
++
++@pytest.mark.parametrize("is_hybrid", [False, True])
++def test_speculator_drafts_with_the_targets_final_layers(
++    monkeypatch, tmp_path, dist_init, is_hybrid
++):
++    speculator, target = _load(monkeypatch, tmp_path, is_hybrid)
++
++    decoder = target.language_model.model if is_hybrid else target.model
++    assert decoder.aux_hidden_state_layers == (2,)
++    draft_layers = speculator.model.draft_layers.layers
++    assert [layer.input_layernorm for layer in draft_layers] == [
++        layer.input_layernorm for layer in decoder.layers[2:]
++    ]
++    groups = [group for groups in speculator.attn_groups for group in groups]
++    names = sorted(name for group in groups for name in group.layer_names)
++    assert [name.partition("layers.")[2][0] for name in names] == ["2", "3"]
++
++
++def test_new_target_weights_reach_the_head(monkeypatch, tmp_path, dist_init):
++    speculator, target = _load(monkeypatch, tmp_path)
++    codes = speculator.model.head.codes
++    before = codes.clone()
++    target.lm_head.weight.neg_()
++    speculator.model.refresh_derived_weights()
++    assert speculator.model.head.codes is codes and not torch.equal(codes, before)
++
++
++def test_unsupported_target_is_refused_at_launch(tmp_path):
++    vllm_config = _vllm_config(tmp_path, model={"dtype": "float16"})
++    with pytest.raises(ValueError, match="set --dtype bfloat16"):
++        JumpSpecSpeculator(vllm_config, torch.device("cpu"))
++
++
++class _RecordedModel(torch.nn.Module):
++    """Stands in for the draft pass, whose kernels need a GPU."""
++
++    context: ForwardContext
++    bonus_ids: list[int]
++
++    def forward(self, positions, start_state, bonus_ids):
++        self.context, self.bonus_ids = get_forward_context(), bonus_ids.tolist()
++        return positions.view(len(bonus_ids), -1)
++
++
++def test_draft_pass_reads_the_accepted_state_and_stores_none(
++    monkeypatch, tmp_path, dist_init
++):
++    """2 requests in a graph for 4. The metadata must select the path that reads the
++    state at each request's last accepted token, padding rows aside."""
++    speculator, _ = _load(monkeypatch, tmp_path, is_hybrid=True)
++    speculator.model = model = _RecordedModel()
++    batch = InputBatch.make_dummy(2, 8, speculator.input_buffers)
++    batch.idx_mapping = torch.tensor([3, 1])
++    assert isinstance(speculator.model_state, MambaHybridModelState)
++    speculator.model_state.num_accepted_tokens_gpu[:4] = torch.tensor([4, 2, 4, 5])
++    speculator.input_buffers.input_ids[:16:4] = torch.tensor([7, VOCAB, -1, 0])
++    graph = BatchExecutionDescriptor(CUDAGraphMode.FULL, 16, 4)
++
++    attn_metadata = speculator._build_draft_metadata(batch, 2, graph)
++    speculator._generate_draft(4, 16, attn_metadata, None, None)
++
++    name = next(name for name in attn_metadata if name.endswith("linear_attn"))
++    assert attn_metadata[name].num_accepted_tokens[:2].tolist() == [5, 2]
++    assert not attn_metadata[name].is_read_only
++    assert model.context.attn_metadata[name].is_read_only
++    assert model.bonus_ids == [7, VOCAB - 1, 0, 0]
++
++    # A graph replay skips the checks in the captured function.
++    speculator.num_query_per_req = 5
++    with pytest.raises(ValueError, match="read-only GDN pass"):
++        speculator._build_draft_metadata(batch, 2, graph)
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="JumpSpec needs CUDA")
++@pytest.mark.parametrize("enforce_eager", [True, False])
++@pytest.mark.parametrize("model", ["Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B"])
++def test_greedy_output_is_the_targets(
++    tmp_path, vllm_runner, enable_pickle, model, enforce_eager
++):
++    """Whatever the adapter drafts, the target's output and state must not change.
++
++    An adapter with small random weights repeats the token it starts from. Its drafts
++    are accepted in the first prompt's output and rejected almost everywhere else."""
++    from tests.v1.e2e.spec_decode.utils import compute_acceptance_rate
++    from vllm import SamplingParams
++    from vllm.transformers_utils.config import get_config
++
++    prompts = [
++        " la" * 64,
++        "The capital of France is",
++        "Write a Python function that returns the n-th Fibonacci number.\n",
++    ]
++    is_hybrid = "Qwen3.5" in model
++    params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=2)
++    kwargs = dict(
++        dtype="bfloat16",
++        max_model_len=512,
++        enforce_eager=enforce_eager,
++        gpu_memory_utilization=0.4,
++        enable_prefix_caching=not is_hybrid,
++        language_model_only=is_hybrid,
++        disable_log_stats=False,
++    )
++    with vllm_runner(model, **kwargs) as runner:
++        rows = runner.apply_model(_check_rows)[0]
++        expected = runner.generate_w_logprobs(prompts, params)
++
++    config = get_config(model, trust_remote_code=False).get_text_config()
++    _write_adapter(tmp_path, config, rows)
++    spec = {"method": "jumpspec", "model": str(tmp_path), "num_speculative_tokens": 4}
++    with vllm_runner(model, **kwargs, speculative_config=spec) as runner:
++        actual = runner.generate_w_logprobs(prompts, params)
++        acceptance_rate = compute_acceptance_rate(runner.llm.get_metrics())
++
++    # Verification runs several rows per step, so rounding may decide a near tie
++    # differently.
++    check_logprobs_close(
++        outputs_0_lst=expected,
++        outputs_1_lst=actual,
++        name_0="target",
++        name_1="jumpspec",
++    )
++    assert 0 < acceptance_rate < 1
++
++
++# --- Helpers ---
++
++
++def _check_rows(model: torch.nn.Module) -> torch.Tensor:
++    """The LM head rows of the tokens an adapter from `_write_adapter` checks."""
++    lm_head = getattr(model, "language_model", model).lm_head
++    return lm_head.weight[:NUM_CHECKS].float().cpu()
++
++
++def _codes(rows: torch.Tensor, basis: dict[str, torch.Tensor]) -> torch.Tensor:
++    centered = F.normalize(rows.double(), dim=-1) - basis["basis.mean"]
++    whitened = centered @ basis["basis.directions"] / basis["basis.values"].sqrt()
++    return F.normalize(whitened, dim=-1).float()
++
++
++def _write_adapter(
++    path: Path,
++    target: PreTrainedConfig | None = None,
++    check_rows: torch.Tensor | None = None,
++    block: int = 4,
++) -> dict[str, torch.Tensor]:
++    """An adapter with random weights for `target`'s text config, or for a small
++    dense model with 4 layers. `check_rows` are the target's (see `_check_rows`)."""
++    target = target or _text_config()
++    layers, hidden = target.num_hidden_layers, target.hidden_size
++    heads, head_dim = target.num_attention_heads, target.head_dim
++    kv_size = target.num_key_value_heads * head_dim
++    is_hybrid = "linear_attention" in target.layer_types
++    rank, start = 2, layers // 2
++    generator = torch.Generator().manual_seed(0)
++
++    def random(*shape: int) -> torch.Tensor:
++        return 0.02 * torch.randn(*shape, generator=generator)
++
++    tensors = {
++        "slot_embed": random(block + 1, hidden),
++        "bonus.lora_a": random(rank, hidden),
++        "bonus.lora_b": random(hidden, rank),
++        "head.readout": random(RANK, hidden),
++        "head.write": random(hidden, MESSAGE),
++        "head.message": random(MESSAGE, RANK),
++        "head.receiver_gate": random(MESSAGE, RANK),
++        "head.predecessor_gate": random(MESSAGE, RANK),
++        "head.bias": random(MESSAGE),
++        "head.basis.directions": random(hidden, RANK).double(),
++        "head.basis.values": torch.ones(RANK, dtype=torch.float64),
++        "head.basis.mean": random(hidden).double(),
++        "head.basis.check_tokens": torch.arange(NUM_CHECKS),
++    }
++    if check_rows is None:
++        check_rows = random(NUM_CHECKS, hidden)
++    head = {k.removeprefix("head."): v for k, v in tensors.items() if "basis" in k}
++    tensors["head.basis.check_codes"] = _codes(check_rows, head)
++    for layer in range(start, layers):
++        projections = {
++            "mlp.gate_proj": (hidden, target.intermediate_size),
++            "mlp.up_proj": (hidden, target.intermediate_size),
++            "mlp.down_proj": (target.intermediate_size, hidden),
++        }
++        if target.layer_types[layer] == "linear_attention":
++            keys = target.linear_num_key_heads * target.linear_key_head_dim
++            values = target.linear_num_value_heads * target.linear_value_head_dim
++            projections |= {
++                "linear_attn.in_proj_qkv": (hidden, 2 * keys + values),
++                "linear_attn.in_proj_z": (hidden, values),
++                "linear_attn.out_proj": (values, hidden),
++            }
++        else:
++            # Hybrid targets project a gate together with the query.
++            query = heads * head_dim * (2 if is_hybrid else 1)
++            projections |= {
++                "self_attn.q_proj": (hidden, query),
++                "self_attn.k_proj": (hidden, kv_size),
++                "self_attn.v_proj": (hidden, kv_size),
++                "self_attn.o_proj": (heads * head_dim, hidden),
++            }
++        for name, (inputs, outputs) in projections.items():
++            tensors[f"layers.{layer}.{name}.lora_a"] = random(rank, inputs)
++            tensors[f"layers.{layer}.{name}.lora_b"] = random(outputs, rank)
++    save_file(tensors, path / WEIGHTS_NAME)
++    config = {
++        "format_version": 1,
++        "base_model_name_or_path": "target",
++        "num_hidden_layers": layers,
++        "hidden_size": hidden,
++        "draft_start_layer": start,
++        "block_size": block,
++        "lora_rank": rank,
++        "lora_scale": 2.0,
++        "bonus_rank": rank,
++        "head": {"rank": RANK, "message_size": MESSAGE, "top_k": TOP_K},
++    }
++    (path / CONFIG_NAME).write_text(json.dumps(config))
++    return tensors
++
++
++def _text_config(is_hybrid: bool = False, **sizes) -> PreTrainedConfig:
++    if not is_hybrid:
++        return Qwen3Config(architectures=["Qwen3ForCausalLM"], **SIZES | sizes)
++    layer_types = ["linear_attention"] * 2 + ["full_attention", "linear_attention"]
++    text = SIZES | {"layer_types": layer_types, "linear_num_value_heads": 4} | sizes
++    text |= {"linear_num_key_heads": 4, "linear_key_head_dim": 8}
++    return Qwen3_5Config(
++        architectures=["Qwen3_5ForConditionalGeneration"],
++        text_config=text | {"linear_value_head_dim": 8},
++        vision_config={"depth": 1, "hidden_size": 16, "num_heads": 2},
++    )
++
++
++def _spec(
++    adapter: Path | str, target: PreTrainedConfig | None = None, **options
++) -> SpeculativeConfig:
++    return SpeculativeConfig(
++        **{
++            "method": "jumpspec",
++            "model": str(adapter),
++            "target_model_config": create_test_model_config(target or _text_config()),
++            "target_parallel_config": ParallelConfig(),
++        }
++        | options
++    )
++
++
++def _vllm_config(
++    path: Path, is_hybrid: bool = False, block: int = 4, **settings
++) -> VllmConfig:
++    """A small target and an adapter for it, written to `path`. `settings` are
++    VllmConfig's, or options of its sub-configs under `model`, `cache`, .."""
++    target = _text_config(is_hybrid)
++    _write_adapter(path, target.get_text_config(), block=block)
++    model = {"dtype": "bfloat16", "language_model_only": is_hybrid}
++    cache = {"block_size": 32, "enable_prefix_caching": False}
++    configs = {
++        "target_model_config": create_test_model_config(
++            target, **model | settings.pop("model", {})
++        ),
++        "target_parallel_config": ParallelConfig(**settings.pop("parallel", {})),
++    }
++    return create_test_vllm_config(
++        model_config=configs["target_model_config"],
++        parallel_config=configs["target_parallel_config"],
++        cache_config=CacheConfig(**cache | settings.pop("cache", {})),
++        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
++        speculative_config=_spec(path, **configs, **settings.pop("spec", {})),
++        **settings,
++    )
++
++
++def _load(
++    monkeypatch, path: Path, is_hybrid: bool = False
++) -> tuple[JumpSpecSpeculator, torch.nn.Module]:
++    """A speculator set up on a small random target as the model runner does it."""
++    device = torch.device("cpu")
++    # 256 tokens fill the 8 cache blocks below.
++    vllm_config = _vllm_config(path, is_hybrid, model={"max_model_len": 256})
++    with set_current_vllm_config(vllm_config):
++        target = initialize_model(vllm_config).to(device).requires_grad_(False)
++    generator = torch.Generator().manual_seed(0)
++    for parameter in target.parameters():
++        parameter.normal_(generator=generator)
++    text_config = vllm_config.model_config.hf_text_config
++    _write_adapter(path, text_config, _check_rows(target))
++    with monkeypatch.context() as patch:
++        patch.setattr(type(current_platform), "is_cuda", lambda self: True)
++        speculator = JumpSpecSpeculator(vllm_config, device)
++    speculator.load_model(target)
++
++    vllm_config.cache_config.kv_cache_layout = "LBNHC"
++    vllm_config.cache_config.num_gpu_blocks = 8
++    layer_configs = get_kv_cache_layer_configs(vllm_config)
++    groups = get_kv_cache_groups(vllm_config, layer_configs)
++    block_sizes = [group.block_size for group in groups]
++    speculator.set_attn(
++        init_model_state(vllm_config, target, None, device),
++        KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups),
++        BlockTables(
++            block_sizes,
++            max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
++            max_num_batched_tokens=64,
++            max_num_blocks_per_group=[8] * len(groups),
++            device=device,
++        ),
++        speculator.input_buffers,
++        target_attn_groups=[],
++        kernel_block_sizes=block_sizes,
++    )
++    return speculator, target
++
++
++def _norm(x: torch.Tensor) -> torch.Tensor:
++    # As the fused norm kernels do.
++    assert x.dim() == 2
++    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
++
++
++def _head(change=None) -> tuple[JumpSpecHead, torch.Tensor]:
++    """A random head and its LM head. `change` edits the adapter's tensors and the LM
++    head after the adapter recorded its token codes."""
++    generator = torch.Generator().manual_seed(0)
++
++    def random(*shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
++        return torch.randn(*shape, generator=generator, dtype=torch.float64).to(dtype)
++
++    # The last rows pad the vocabulary and must never be read.
++    lm_head = torch.nn.Linear(HIDDEN, VOCAB + 14, bias=False).requires_grad_(False)
++    weight = lm_head.weight.copy_(random(VOCAB + 14, HIDDEN))
++    weight[VOCAB:] = math.nan
++    state = {
++        "readout": random(RANK, HIDDEN),
++        "write": random(HIDDEN, MESSAGE),
++        "message": random(MESSAGE, RANK),
++        "receiver_gate": random(MESSAGE, RANK),
++        "predecessor_gate": random(MESSAGE, RANK),
++        "bias": random(MESSAGE),
++        "basis.directions": random(HIDDEN, RANK, dtype=torch.float64),
++        "basis.values": random(RANK, dtype=torch.float64).abs() + 0.1,
++        "basis.mean": 0.01 * random(HIDDEN, dtype=torch.float64),
++        "basis.check_tokens": torch.arange(0, 2 * NUM_CHECKS, 2),
++    }
++    state["basis.check_codes"] = _codes(weight[state["basis.check_tokens"]], state)
++    if change is not None:
++        change(state, weight[:VOCAB])
++    head = JumpSpecHead(
++        JumpSpecHeadConfig(rank=RANK, message_size=MESSAGE, top_k=TOP_K),
++        state,
++        lm_head=lm_head,
++        final_norm=_norm,
++        vocab_size=VOCAB,
++    )
++    return head, weight[:VOCAB]
++
++
++def _refine(head: JumpSpecHead, hidden: torch.Tensor, sender: int) -> torch.Tensor:
++    """One slot's hidden state given the token before it, written out by hand."""
++    receiver = math.sqrt(RANK) * F.normalize(head.readout @ hidden, dim=-1)
++    code = math.sqrt(RANK) * head.codes[sender]
++    gate = torch.sigmoid(
++        head.receiver_gate @ receiver + head.predecessor_gate @ code + head.bias
++    )
++    rms = hidden.norm() / math.sqrt(HIDDEN)
++    refined = hidden + rms * (head.write @ (gate * (head.message @ code)))
++    return _norm(refined[None])[0]
+diff --git a/tests/v1/spec_decode/test_jumpspec_model.py b/tests/v1/spec_decode/test_jumpspec_model.py
+new file mode 100644
+index 0000000..c3b5316
+--- /dev/null
++++ b/tests/v1/spec_decode/test_jumpspec_model.py
+@@ -0,0 +1,381 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The JumpSpec draft pass around the target's layers, on small stand-in layers."""
++
++import types
++
++import pytest
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from vllm.forward_context import override_forward_context
++from vllm.model_executor.models.interfaces import EagleModelMixin
++from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
++from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import (
++    JumpSpecCheckpoint,
++    JumpSpecConfig,
++    JumpSpecHeadConfig,
++    LoRAFactors,
++)
++from vllm.v1.worker.gpu.spec_decode.jumpspec.draft_model import (
++    JumpSpecDraftModel,
++    select_start_state,
++)
++from vllm.v1.worker.gpu.spec_decode.jumpspec.lora import build_draft_layer
++
++HIDDEN, VOCAB, INTERMEDIATE = 16, 11, 20
++HEADS, KV_HEADS, HEAD_DIM = 4, 2, 6
++KEY_DIM, VALUE_DIM = 8, 12
++RANK, SCALE, BLOCK = 2, 1.5, 4
++NUM_LAYERS, START_LAYER = 3, 1
++
++MLP_WIDTHS = {
++    "mlp.gate_proj": INTERMEDIATE,
++    "mlp.up_proj": INTERMEDIATE,
++    "mlp.down_proj": HIDDEN,
++}
++GDN_WIDTHS = {
++    "linear_attn.in_proj_qkv": 2 * KEY_DIM + VALUE_DIM,
++    "linear_attn.in_proj_z": VALUE_DIM,
++    "linear_attn.out_proj": HIDDEN,
++} | MLP_WIDTHS
++
++
++def _attention_widths(gated: bool) -> dict[str, int]:
++    return {
++        "self_attn.q_proj": HEADS * HEAD_DIM * (2 if gated else 1),
++        "self_attn.k_proj": KV_HEADS * HEAD_DIM,
++        "self_attn.v_proj": KV_HEADS * HEAD_DIM,
++        "self_attn.o_proj": HIDDEN,
++    } | MLP_WIDTHS
++
++
++# Each case: layer kind, projection path, the LoRA'd projections fused into it.
++@pytest.mark.parametrize(
++    "kind,path,parts",
++    [
++        ("dense", "self_attn.qkv_proj", ["q_proj", "k_proj", "v_proj"]),
++        ("gated", "self_attn.qkv_proj", ["q_proj", "k_proj", "v_proj"]),
++        ("gated", "self_attn.o_proj", ["o_proj"]),
++        ("gdn", "linear_attn.in_proj_qkvz", ["in_proj_qkv", "in_proj_z"]),
++        ("gdn", "linear_attn.out_proj", ["out_proj"]),
++        ("gdn", "mlp.gate_up_proj", ["gate_proj", "up_proj"]),
++        ("dense", "mlp.down_proj", ["down_proj"]),
++    ],
++)
++def test_lora_lands_on_the_slice_of_its_projection(kind, path, parts):
++    layer = _layer(kind)
++    adapter = _adapter({0: kind})
++    draft = build_draft_layer(layer, 0, adapter)
++    base = layer.get_submodule(path)
++    x = torch.randn(5, base.weight.shape[1])
++
++    deltas = []
++    for part in parts:
++        factors = adapter.lora[0, f"{path.split('.')[0]}.{part}"]
++        deltas.append(SCALE * x @ factors.a.T @ factors.b.T)
++
++    parent, name = path.split(".")
++    output, _ = draft._modules[parent]._modules[name](x)
++    torch.testing.assert_close(output, base(x)[0] + torch.cat(deltas, dim=-1))
++
++
++def test_draft_layer_leaves_the_target_layer_alone():
++    layer = _layer("gdn")
++    calls = []
++    layer.register_forward_hook(lambda *args: calls.append(args))
++    modules = dict(layer.named_modules())
++    params = {name: p.clone() for name, p in layer.named_parameters()}
++
++    draft = build_draft_layer(layer, 0, _adapter({0: "gdn"}))
++    x = torch.randn(3, HIDDEN)
++    draft(positions=None, hidden_states=x, residual=None)
++
++    assert not calls
++    assert dict(layer.named_modules()) == modules
++    assert all(torch.equal(p, params[name]) for name, p in layer.named_parameters())
++    # Everything that has no LoRA is the target's own module, KV slots included.
++    assert draft.input_layernorm is layer.input_layernorm
++    assert draft.linear_attn.in_proj_ba is layer.linear_attn.in_proj_ba
++
++
++def test_methods_stored_on_a_module_run_the_draft_projections():
++    """The GDN layer keeps its forward as a bound method, which a plain copy would
++    leave bound to the target."""
++    layer = _layer("gdn")
++    draft = build_draft_layer(layer, 0, _adapter({0: "gdn"}))
++    x = torch.randn(3, HIDDEN)
++    assert draft.linear_attn._forward_method.__self__ is draft.linear_attn
++    assert not torch.allclose(draft.linear_attn(x), layer.linear_attn(x))
++
++
++@pytest.mark.parametrize("change", ["missing", "extra"])
++def test_lora_set_must_match_the_layer(change):
++    adapter = _adapter({0: "gdn"})
++    if change == "missing":
++        del adapter.lora[0, "linear_attn.in_proj_z"]
++    else:
++        adapter.lora[0, "linear_attn.in_proj_b"] = adapter.lora[0, "mlp.down_proj"]
++    with pytest.raises(ValueError, match="in layer 0, expected"):
++        build_draft_layer(_layer("gdn"), 0, adapter)
++
++
++@pytest.mark.parametrize(
++    "attribute,value,match",
++    [
++        ("use_replayssm", True, "without ReplaySSM"),
++        ("gdn_decode_kernel", "CPU", "CUDA and Triton GDN kernels"),
++        ("gqa_interleaved_layout", True, "interleaved"),
++    ],
++)
++def test_gdn_kernels_that_always_store_are_refused(attribute, value, match):
++    layer = _layer("gdn")
++    setattr(layer.linear_attn, attribute, value)
++    with pytest.raises(ValueError, match=match):
++        build_draft_layer(layer, 0, _adapter({0: "gdn"}))
++
++
++def test_start_rows_are_summed_before_the_only_cast():
++    target = _target(["gdn", "gated", "gdn"]).to(torch.bfloat16)
++    adapter = _adapter({1: "gated", 2: "gdn"})
++    model = JumpSpecDraftModel(target, adapter, 3)
++    h = torch.randn(2, HIDDEN, dtype=torch.bfloat16)
++    before = h.clone()
++    bonus_ids = torch.tensor([4, 9])
++
++    rows = model.start_rows(h, bonus_ids)
++
++    embeds = target.model.embed_tokens(bonus_ids).float()
++    bonus = embeds @ adapter.bonus.a.T @ adapter.bonus.b.T
++    expected = [
++        h[request].float() + adapter.slot_embed[slot] + bonus[request]
++        for request in range(2)
++        for slot in range(3)
++    ]
++    torch.testing.assert_close(rows, torch.stack(expected).to(torch.bfloat16))
++    # The layers' norms update the residual in place.
++    rows.zero_()
++    assert torch.equal(h, before)
++
++
++def test_select_start_state_takes_the_last_accepted_row():
++    aux = torch.arange(9.0).unsqueeze(1).expand(9, HIDDEN)
++    # A verified request with 4 rows, a prefill with 3 and a fully accepted one.
++    out = torch.full((4, HIDDEN), -1.0)
++    select_start_state(aux, torch.tensor([0, 4, 7, 9, 9]), torch.tensor([2, 0, 0]), out)
++    assert out[:, 0].tolist() == [1.0, 6.0, 8.0, -1.0]
++
++
++@pytest.mark.parametrize("num_draft_tokens", [0, BLOCK + 1])
++def test_number_of_drafts_is_bounded_by_the_adapter(num_draft_tokens):
++    target = _target(["gdn", "gated", "gdn"])
++    adapter = _adapter({1: "gated", 2: "gdn"})
++    with pytest.raises(ValueError, match=f"1 to {BLOCK} tokens"):
++        JumpSpecDraftModel(target, adapter, num_draft_tokens)
++
++
++def test_forward_refuses_gdn_metadata_that_stores_state():
++    target = _target(["gdn", "gated", "gdn"])
++    model = JumpSpecDraftModel(target, _adapter({1: "gated", 2: "gdn"}), BLOCK)
++    assert not list(model.parameters())
++    name = target.model.layers[2].linear_attn.prefix
++    assert model.gdn_layer_names == [name]
++    metadata = GDNAttentionMetadata(0, 0, 0, 0, 1, BLOCK, BLOCK)
++
++    def run(attn_metadata):
++        context = types.SimpleNamespace(attn_metadata=attn_metadata)
++        with override_forward_context(context):
++            return model(torch.arange(BLOCK), torch.randn(1, HIDDEN), torch.tensor([3]))
++
++    with pytest.raises(RuntimeError, match="would store into the GDN state"):
++        run({name: metadata})
++    with pytest.raises(RuntimeError, match="No GDN metadata"):
++        run({})
++
++    metadata.read_only_state_indices = torch.zeros(1, BLOCK + 1, dtype=torch.int32)
++    pre_norm = run({name: metadata})
++    assert pre_norm.shape == (BLOCK, HIDDEN)
++    before = pre_norm.clone()
++    assert model.compute_logits(pre_norm).shape == (BLOCK, VOCAB)
++    assert torch.equal(pre_norm, before)
++
++
++def test_untrained_draft_is_the_targets_own_final_layers():
++    """And a dense target needs no GDN metadata."""
++    target = _target(["dense"] * 3)
++    adapter = _adapter({1: "dense", 2: "dense"})
++    for factors in [adapter.bonus, *adapter.lora.values()]:
++        factors.b.zero_()
++    adapter.slot_embed.zero_()
++    model = JumpSpecDraftModel(target, adapter, BLOCK)
++    h = torch.randn(1, HIDDEN)
++
++    with override_forward_context(types.SimpleNamespace(attn_metadata={})):
++        logits = model.compute_logits(model(torch.arange(BLOCK), h, torch.tensor([3])))
++
++    hidden, residual = h.clone(), None
++    for layer in target.model.layers[START_LAYER:]:
++        hidden, residual = layer(None, hidden, residual)
++    expected = target.compute_logits(target.model.norm(hidden + residual))
++    torch.testing.assert_close(logits, expected.expand(BLOCK, -1))
++
++
++class _Linear(nn.Module):
++    """Like the parallel linear layers: returns (output, bias)."""
++
++    def __init__(self, in_features: int, out_features: int):
++        super().__init__()
++        self.weight = nn.Parameter(
++            torch.randn(out_features, in_features), requires_grad=False
++        )
++
++    def forward(self, x):
++        return F.linear(x, self.weight), None
++
++
++class _Norm(nn.Module):
++    """Updates the residual in place, like the fused norms."""
++
++    def __init__(self):
++        super().__init__()
++        self.weight = nn.Parameter(torch.ones(HIDDEN), requires_grad=False)
++
++    def forward(self, x, residual=None):
++        if residual is None:
++            return F.normalize(x, dim=-1)
++        residual.add_(x)
++        return F.normalize(residual, dim=-1), residual
++
++
++class _Attention(nn.Module):
++    def __init__(self, gated: bool):
++        super().__init__()
++        self.q_size, self.kv_size = HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM
++        self.attn_output_gate = gated
++        widths = _attention_widths(gated)
++        self.qkv_proj = _Linear(
++            HIDDEN, sum(widths[f"self_attn.{name}_proj"] for name in "qkv")
++        )
++        self.o_proj = _Linear(self.q_size, HIDDEN)
++
++    def forward(self, x):
++        return self.o_proj(self.qkv_proj(x)[0][:, : self.q_size])[0]
++
++
++class _GatedDeltaNet(nn.Module):
++    def __init__(self, prefix: str):
++        super().__init__()
++        self.prefix = prefix
++        self.key_dim, self.value_dim = KEY_DIM, VALUE_DIM
++        self.use_replayssm = self.gqa_interleaved_layout = False
++        self.gdn_decode_kernel = "cuda"
++        self.in_proj_qkvz = _Linear(HIDDEN, 2 * (KEY_DIM + VALUE_DIM))
++        self.in_proj_ba = _Linear(HIDDEN, 2)
++        self.out_proj = _Linear(VALUE_DIM, HIDDEN)
++        self._forward_method = self._forward
++
++    def _forward(self, x):
++        return self.out_proj(self.in_proj_qkvz(x)[0][:, -VALUE_DIM:])[0]
++
++    def forward(self, x):
++        return self._forward_method(x)
++
++
++class _MLP(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.gate_up_proj = _Linear(HIDDEN, 2 * INTERMEDIATE)
++        self.down_proj = _Linear(INTERMEDIATE, HIDDEN)
++
++    def forward(self, x):
++        gate, up = self.gate_up_proj(x)[0].chunk(2, dim=-1)
++        return self.down_proj(F.silu(gate) * up)[0]
++
++
++class _Layer(nn.Module):
++    def __init__(self, kind: str, prefix: str):
++        super().__init__()
++        self.input_layernorm, self.post_attention_layernorm = _Norm(), _Norm()
++        if kind == "gdn":
++            self.linear_attn = _GatedDeltaNet(f"{prefix}.linear_attn")
++        else:
++            self.self_attn = _Attention(gated=kind == "gated")
++        self.mlp = _MLP()
++
++    def forward(self, positions, hidden_states, residual):
++        if residual is None:
++            residual = hidden_states
++            hidden_states = self.input_layernorm(hidden_states)
++        else:
++            hidden_states, residual = self.input_layernorm(hidden_states, residual)
++        mixer = "linear_attn" if "linear_attn" in self._modules else "self_attn"
++        hidden_states = self._modules[mixer](hidden_states)
++        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
++        return self.mlp(hidden_states), residual
++
++
++class _Decoder(nn.Module, EagleModelMixin):
++    def __init__(self, kinds: list[str]):
++        super().__init__()
++        self.embed_tokens = nn.Embedding(VOCAB, HIDDEN)
++        self.layers = nn.ModuleList(
++            _Layer(kind, f"model.layers.{i}") for i, kind in enumerate(kinds)
++        )
++        self.norm = _Norm()
++
++
++class _Target(nn.Module):
++    def __init__(self, kinds: list[str]):
++        super().__init__()
++        self.model = _Decoder(kinds)
++        self.lm_head = _Linear(HIDDEN, VOCAB)
++
++    def compute_logits(self, hidden_states):
++        return self.lm_head(hidden_states)[0]
++
++
++def _target(kinds: list[str]) -> _Target:
++    torch.manual_seed(0)
++    return _Target(kinds).requires_grad_(False)
++
++
++def _layer(kind: str) -> _Layer:
++    torch.manual_seed(0)
++    return _Layer(kind, "model.layers.0")
++
++
++def _adapter(kinds: dict[int, str]) -> JumpSpecCheckpoint:
++    torch.manual_seed(1)
++    inputs = {
++        "self_attn.o_proj": HEADS * HEAD_DIM,
++        "linear_attn.out_proj": VALUE_DIM,
++        "mlp.down_proj": INTERMEDIATE,
++    }
++    lora = {}
++    for layer_id, kind in kinds.items():
++        widths = GDN_WIDTHS if kind == "gdn" else _attention_widths(kind == "gated")
++        for name, width in widths.items():
++            lora[layer_id, name] = LoRAFactors(
++                a=torch.randn(RANK, inputs.get(name, HIDDEN)),
++                b=torch.randn(width, RANK),
++            )
++    config = JumpSpecConfig(
++        format_version=1,
++        base_model_name_or_path="target",
++        num_hidden_layers=NUM_LAYERS,
++        hidden_size=HIDDEN,
++        draft_start_layer=START_LAYER,
++        block_size=BLOCK,
++        lora_rank=RANK,
++        lora_scale=SCALE,
++        bonus_rank=RANK,
++        head=JumpSpecHeadConfig(rank=1, message_size=1, top_k=1),
++    )
++    return JumpSpecCheckpoint(
++        config=config,
++        lora=lora,
++        slot_embed=torch.randn(BLOCK + 1, HIDDEN),
++        bonus=LoRAFactors(a=torch.randn(RANK, HIDDEN), b=torch.randn(HIDDEN, RANK)),
++        head={},
++    )
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index 67e8334..7c5a9a2 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -125,6 +125,7 @@ SpeculativeMethod = Literal[
+     "ngram",
+     "draft_model",
+     "dfly",
++    "jumpspec",
+     "suffix",
+     EagleModelTypes,
+     NgramGPUTypes,
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index feec1b2..5bf6289 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -2516,6 +2516,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 if self.use_replayssm
+                 else spec_state_indices_tensor.size(-1),
+                 validate_data=False,
++                update_state=not attn_metadata.is_read_only,
+             )
+ 
+         # 1.2: Process the remaining part
+@@ -2747,6 +2748,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+ 
+         # 2.1: Process the multi-query part
+         if run_spec and self.use_replayssm:
++            assert not attn_metadata.is_read_only
+             assert spec_state_indices_tensor is not None
+             assert spec_query_start_loc is not None
+             assert mixed_qkv_spec is not None
+@@ -2788,6 +2790,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             )
+         elif run_spec:
+             query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
++            recurrence_slots, recurrence_accepted = attn_metadata.spec_recurrence_slots
+             core_attn_out_spec, last_recurrent_state = (
+                 fused_sigmoid_gating_delta_rule_update(
+                     A_log=self.A_log,
+@@ -2803,8 +2806,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                         : attn_metadata.num_spec_decodes
+                         + 1  # type: ignore[attr-defined]
+                     ],
+-                    ssm_state_indices=spec_state_indices_tensor,
+-                    num_accepted_tokens=num_accepted_tokens,
++                    ssm_state_indices=recurrence_slots,
++                    num_accepted_tokens=recurrence_accepted,
+                     use_qk_l2norm_in_kernel=True,
+                     beta_scale=self.beta_scale,
+                 )
+@@ -3507,6 +3510,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             max_query_len=state_indices.size(1),
+             validate_data=False,
+             enable_pdl=True,
++            update_state=not attn_metadata.is_read_only,
+         )
+         self._forward_core_decode_spec_post_conv_fused_norm(
+             mixed_qkv=mixed_qkv,
+@@ -3526,9 +3530,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         core_attn_out: torch.Tensor,
+         attn_metadata: GDNAttentionMetadata,
+     ) -> None:
+-        state_indices = attn_metadata.spec_state_indices_tensor
++        state_indices, num_accepted_tokens = attn_metadata.spec_recurrence_slots
+         cu_seqlens = attn_metadata.spec_query_start_loc
+-        num_accepted_tokens = attn_metadata.num_accepted_tokens
+         assert state_indices is not None
+         assert cu_seqlens is not None
+         assert num_accepted_tokens is not None
+diff --git a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+index 8cdd634..f794b17 100644
+--- a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
++++ b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+@@ -807,6 +807,7 @@ def _causal_conv1d_update_kernel(
+     SILU_ACTIVATION: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
+     IS_SPEC_DECODING: tl.constexpr,
++    UPDATE_STATE: tl.constexpr,
+     NP2_STATELEN: tl.constexpr,
+     HAS_NULL_BLOCK: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+@@ -982,7 +983,9 @@ def _causal_conv1d_update_kernel(
+         idx_tokens * stride_conv_state_tok
+     )[:, None]
+     mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
+-    tl.store(conv_state_ptrs_target, new_conv_state, mask)
++    # The outputs only read the history columns loaded in STEP 1.
++    if UPDATE_STATE:
++        tl.store(conv_state_ptrs_target, new_conv_state, mask)
+ 
+     x_base_1d = x_base  # starting of chunk [BLOCK_N]
+     mask_x_1d = idx_feats < dim
+@@ -1130,6 +1133,7 @@ def causal_conv1d_update(
+     validate_data=False,
+     out: torch.Tensor | None = None,
+     enable_pdl: bool = False,
++    update_state: bool = True,
+ ):
+     """x: Input tensor which can take the following shapes:
+ 
+@@ -1166,6 +1170,8 @@ def causal_conv1d_update(
+         the input is overwritten.
+     enable_pdl: launch with PDL on SM90+ (preloads state/weights/bias before
+         waiting on `x`).
++    update_state: store the new window in `conv_state`. False computes the same
++        outputs and leaves `conv_state` untouched.
+     """
+     if validate_data:
+         assert null_block_id is not None
+@@ -1290,6 +1296,7 @@ def causal_conv1d_update(
+         SILU_ACTIVATION=activation in ["silu", "swish"],
+         IS_VARLEN=query_start_loc is not None,
+         IS_SPEC_DECODING=num_accepted_tokens is not None,
++        UPDATE_STATE=update_state,
+         NP2_STATELEN=np2_statelen,
+         HAS_NULL_BLOCK=null_block_id is not None,
+         BLOCK_N=256,
+@@ -1307,5 +1314,14 @@ if current_platform.is_cpu():
+         causal_conv1d_update_cpu_dispatch,
+     )
+ 
++    def _causal_conv1d_update_cpu(*args, update_state: bool = True, **kwargs):
++        # The CPU kernels drop unknown keywords, so the flag would be lost.
++        if not update_state:
++            raise NotImplementedError(
++                "causal_conv1d_update(update_state=False) needs the Triton kernel; "
++                "the CPU kernels always store the convolution state."
++            )
++        return causal_conv1d_update_cpu_dispatch(*args, **kwargs)
++
+     causal_conv1d_fn = causal_conv1d_fn_cpu_dispatch  # ty: ignore[invalid-assignment]
+-    causal_conv1d_update = causal_conv1d_update_cpu_dispatch  # ty: ignore[invalid-assignment]
++    causal_conv1d_update = _causal_conv1d_update_cpu  # ty: ignore[invalid-assignment]
+diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
+index cb503be..4142e85 100644
+--- a/vllm/v1/attention/backends/gdn_attn.py
++++ b/vllm/v1/attention/backends/gdn_attn.py
+@@ -187,6 +187,12 @@ class GDNAttentionMetadata:
+     # slice instead of gathering by spec_token_indx/non_spec_token_indx.
+     is_spec_prefix_contiguous: bool = False
+ 
++    # Set by `read_only_spec_metadata`: the slots the recurrence reads and writes
++    # in a pass that stores no state. The convolution keeps the fields above and
++    # skips its store.
++    read_only_state_indices: torch.Tensor | None = None  # shape: [batch, num_spec + 1]
++    read_only_num_accepted_tokens: torch.Tensor | None = None  # shape: [batch,]
++
+     replay_decode_plan: ReplayDecodePlan | None = None
+ 
+     # Pre-computed FLA chunk metadata (avoids GPU->CPU sync in prepare_chunk_indices)
+@@ -206,6 +212,75 @@ class GDNAttentionMetadata:
+     non_spec_query_lens_cpu: list[int] | None = None
+     token_chunk_offset_ptr: torch.Tensor | None = None
+ 
++    @property
++    def is_read_only(self) -> bool:
++        return self.read_only_state_indices is not None
++
++    @property
++    def spec_recurrence_slots(
++        self,
++    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
++        """The state slot table and accepted-token counts of the recurrence."""
++        if self.read_only_state_indices is not None:
++            return self.read_only_state_indices, self.read_only_num_accepted_tokens
++        return self.spec_state_indices_tensor, self.num_accepted_tokens
++
++
++def check_read_only_spec(m: GDNAttentionMetadata) -> None:
++    """Refuse a batch that `read_only_spec_metadata` cannot keep read-only.
++
++    Reads host values only, so it can also run before a CUDA graph replay, which
++    does not repeat the checks made at capture.
++    """
++    if (
++        m.spec_sequence_masks is None
++        or m.spec_state_indices_tensor is None
++        or m.num_accepted_tokens is None
++        or m.num_spec_decodes == 0
++        or m.num_prefills > 0
++        or m.num_decodes > 0
++    ):
++        raise ValueError(
++            "A read-only GDN pass needs every row on the speculative path: the "
++            "prefill and decode paths ignore the accepted-token offset and store "
++            f"the state (got {m.num_spec_decodes} speculative, {m.num_prefills} "
++            f"prefill and {m.num_decodes} decode requests). Build the metadata with "
++            "num_accepted_tokens and num_decode_draft_tokens_cpu."
++        )
++    width = m.spec_state_indices_tensor.shape[1]
++    num_rows = m.uniform_spec_sequence_length
++    if num_rows is None or num_rows >= width:
++        raise ValueError(
++            f"A read-only GDN pass takes the same number of rows for every request, "
++            f"at most {width - 1}: row {width - 1} would store its state over the "
++            f"committed one (got {num_rows or 'a ragged batch'})."
++        )
++
++
++def read_only_spec_metadata(m: GDNAttentionMetadata) -> GDNAttentionMetadata:
++    """`m` for a pass that starts from the committed state and stores nothing.
++
++    The spec kernels read the state slot of column `num_accepted_tokens - 1` and
++    store the state after row `t` into the slot of column `t`, unless that is the
++    null block. So the recurrence gets a table that is null except for the committed
++    slot in its last column, which a pass with fewer rows than columns never stores
++    to. Call it inside the captured function: it reads the builder's persistent
++    buffers.
++    """
++    check_read_only_spec(m)
++    table, num_accepted_tokens = m.spec_state_indices_tensor, m.num_accepted_tokens
++    assert table is not None and num_accepted_tokens is not None
++    committed = table.gather(1, (num_accepted_tokens.long() - 1).unsqueeze(1))
++    state_indices = table.new_full(table.shape, NULL_BLOCK_ID)
++    state_indices[:, -1:] = committed
++    return replace(
++        m,
++        read_only_state_indices=state_indices,
++        read_only_num_accepted_tokens=num_accepted_tokens.new_full(
++            num_accepted_tokens.shape, table.shape[1]
++        ),
++    )
++
+ 
+ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
+     kv_cache_spec: MambaSpec
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 85a442a..c9a80fa 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1526,7 +1526,9 @@ class Scheduler(SchedulerInterface):
+                         and self.num_sampled_tokens_per_step > 0
+                         and num_new_tokens == 1
+                         and not prefill_scheduled
+-                        and (scheduled_running_reqs or num_computed_tokens > 0)
++                        # Without computed tokens the worker runs a prefill, which
++                        # would advance recurrent state over the placeholders.
++                        and num_computed_tokens > 0
+                     ):
+                         padded_num_tokens = 1 + self.num_spec_tokens
+                         # Pad only when there is room for the sampled token(s).
+@@ -1569,18 +1571,6 @@ class Scheduler(SchedulerInterface):
+                         )
+                         if num_new_tokens == 0:
+                             break
+-                        if (
+-                            pad_spec_decode
+-                            and num_new_tokens != 1 + self.num_spec_tokens
+-                        ):
+-                            # Alignment clipped the placeholder rows. The split
+-                            # aligns prefill chunks, but the padded tail rows are
+-                            # speculative positions, not prefill tokens. A padded
+-                            # request must keep all 1 + num_spec rows or the
+-                            # sampler's row count stops matching its query rows,
+-                            # so drop the padding instead of shortening it.
+-                            num_new_tokens = 1
+-                            pad_spec_decode = False
+ 
+                     # Schedule encoder inputs.
+                     if request.has_encoder_inputs:
+@@ -1615,6 +1605,17 @@ class Scheduler(SchedulerInterface):
+                         # requires full prefill.
+                         num_new_tokens = 0
+ 
++                    if (
++                        pad_spec_decode
++                        and 0 < num_new_tokens != 1 + self.num_spec_tokens
++                    ):
++                        # A limit above clipped the placeholder rows. A padded
++                        # request must keep all 1 + num_spec rows or the
++                        # sampler's row count stops matching its query rows,
++                        # so drop the padding instead of shortening it.
++                        num_new_tokens = 1
++                        pad_spec_decode = False
++
+                     if num_new_tokens == 0:
+                         # The request cannot be scheduled. Release any encoder
+                         # cache hits pinned before num_new_tokens dropped to 0,
+diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
+new file mode 100644
+index 0000000..42741d2
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
+@@ -0,0 +1,177 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""On-disk format of a JumpSpec adapter.
++
++An adapter is a folder or Hub repo with `jumpspec_config.json` and
++`model.safetensors`. It holds only what is trained: LoRA factors for the target's
++final layers, one start embedding per draft slot, a low-rank projection of the
++bonus token's embedding, and the refinement head with a few token codes that
++identify the target's LM head.
++"""
++
++import json
++import os
++import re
++from dataclasses import dataclass
++
++import huggingface_hub
++import msgspec
++import torch
++from huggingface_hub.errors import (
++    HfHubHTTPError,
++    HFValidationError,
++    LocalEntryNotFoundError,
++)
++from safetensors.torch import load_file
++
++from vllm.transformers_utils.repo_utils import hf_api
++
++CONFIG_NAME = "jumpspec_config.json"
++WEIGHTS_NAME = "model.safetensors"
++FORMAT_VERSION = 1
++
++
++class JumpSpecHeadConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
++    rank: int
++    message_size: int
++    top_k: int
++
++
++class JumpSpecConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
++    format_version: int
++    base_model_name_or_path: str
++    num_hidden_layers: int
++    hidden_size: int
++    # The draft pass runs layers draft_start_layer .. num_hidden_layers - 1.
++    draft_start_layer: int
++    # Number of tokens the adapter was trained to propose per round.
++    block_size: int
++    lora_rank: int
++    lora_scale: float
++    bonus_rank: int
++    head: JumpSpecHeadConfig
++
++
++@dataclass(frozen=True, eq=False)
++class LoRAFactors:
++    """`delta(x) = scale * (x @ a.T) @ b.T` for one Hugging Face projection."""
++
++    a: torch.Tensor
++    b: torch.Tensor
++
++
++@dataclass(frozen=True, eq=False)
++class JumpSpecCheckpoint:
++    config: JumpSpecConfig
++    # (layer index, "self_attn.q_proj") -> factors
++    lora: dict[tuple[int, str], LoRAFactors]
++    slot_embed: torch.Tensor
++    bonus: LoRAFactors
++    head: dict[str, torch.Tensor]
++
++
++def resolve_jumpspec_path(
++    path: str, revision: str | None = None, cache_dir: str | None = None
++) -> str:
++    """The local folder of an adapter given as a folder or a Hub repo id."""
++    if not os.path.isdir(path):
++        try:
++            path = hf_api().snapshot_download(
++                repo_id=path,
++                revision=revision,
++                cache_dir=cache_dir,
++                allow_patterns=[CONFIG_NAME, WEIGHTS_NAME],
++                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
++            )
++        except HFValidationError as e:
++            raise ValueError(
++                f"The JumpSpec adapter {path} is neither a folder nor a Hub repo id. "
++                "Set `model` in the speculative config to an exported adapter."
++            ) from e
++        # Offline, an adapter that is not cached. Online, one that does not exist or
++        # needs access.
++        except (LocalEntryNotFoundError, HfHubHTTPError) as e:
++            raise ValueError(
++                f"Could not get the JumpSpec adapter {path} (revision "
++                f"{revision or 'main'}) from the Hub: {e}"
++            ) from e
++    for name in (CONFIG_NAME, WEIGHTS_NAME):
++        if not os.path.isfile(os.path.join(path, name)):
++            raise ValueError(
++                f"{path} is not a JumpSpec adapter: it has no {name}. Set `model` "
++                "in the speculative config to an exported adapter."
++            )
++    return path
++
++
++def load_jumpspec_config(path: str) -> JumpSpecConfig:
++    with open(os.path.join(path, CONFIG_NAME), "rb") as f:
++        data = json.load(f)
++    try:
++        config = msgspec.convert(data, JumpSpecConfig)
++    except msgspec.ValidationError as e:
++        raise ValueError(f"Invalid {CONFIG_NAME} in {path}: {e}") from e
++    if config.format_version != FORMAT_VERSION:
++        raise ValueError(
++            f"JumpSpec adapter {path} has format_version {config.format_version}; "
++            f"this version of vLLM reads version {FORMAT_VERSION}."
++        )
++    if not 0 < config.draft_start_layer < config.num_hidden_layers:
++        raise ValueError(
++            f"JumpSpec draft_start_layer {config.draft_start_layer} is outside "
++            f"1..{config.num_hidden_layers - 1}."
++        )
++    if config.block_size < 1:
++        raise ValueError(f"JumpSpec block_size {config.block_size} must be positive.")
++    return config
++
++
++def load_jumpspec_checkpoint(path: str) -> JumpSpecCheckpoint:
++    config = load_jumpspec_config(path)
++    tensors = load_file(os.path.join(path, WEIGHTS_NAME))
++
++    def take(name: str, *shape: int) -> torch.Tensor:
++        tensor = tensors.pop(name, None)
++        if tensor is None:
++            raise ValueError(f"JumpSpec adapter {path} has no tensor {name}.")
++        if shape and tuple(tensor.shape) != shape:
++            raise ValueError(
++                f"JumpSpec tensor {name} has shape {tuple(tensor.shape)}, "
++                f"expected {shape}."
++            )
++        return tensor
++
++    hidden = config.hidden_size
++    slot_embed = take("slot_embed", config.block_size + 1, hidden)
++    bonus = LoRAFactors(
++        a=take("bonus.lora_a", config.bonus_rank, hidden),
++        b=take("bonus.lora_b", hidden, config.bonus_rank),
++    )
++    head = {
++        name.removeprefix("head."): take(name)
++        for name in sorted(tensors)
++        if name.startswith("head.")
++    }
++
++    lora = {}
++    for name in sorted(tensors):
++        # One spelling per layer, so that no two names give the same projection.
++        match = re.fullmatch(r"(layers\.(0|[1-9]\d*)\.(.+))\.lora_a", name)
++        if match is None:
++            continue
++        prefix, layer_id, module = match[1], int(match[2]), match[3]
++        if not config.draft_start_layer <= layer_id < config.num_hidden_layers:
++            raise ValueError(f"JumpSpec tensor {name} is outside the draft layers.")
++        a, b = take(name), take(f"{prefix}.lora_b")
++        if a.shape[0] != config.lora_rank or b.shape[1] != config.lora_rank:
++            raise ValueError(
++                f"JumpSpec factors {prefix} do not have rank {config.lora_rank}."
++            )
++        lora[(layer_id, module)] = LoRAFactors(a=a, b=b)
++    if tensors:
++        raise ValueError(
++            f"JumpSpec adapter {path} has unknown tensors: {sorted(tensors)[:5]}."
++        )
++    return JumpSpecCheckpoint(
++        config=config, lora=lora, slot_embed=slot_embed, bonus=bonus, head=head
++    )
+diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py
+new file mode 100644
+index 0000000..82aa710
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py
+@@ -0,0 +1,235 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import copy
++from dataclasses import replace
++from typing import TYPE_CHECKING, Any
++
++import torch
++
++import vllm.envs as envs
++from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
++
++if TYPE_CHECKING:
++    from vllm.config import SpeculativeConfig, VllmConfig
++    from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import JumpSpecConfig
++
++SUPPORTED_ARCHITECTURES = ("Qwen3ForCausalLM", "Qwen3_5ForConditionalGeneration")
++# The fused GDN decode kernel takes at most 16 rows per request, one of which is
++# the token the target verifies the drafts after.
++MAX_HYBRID_DRAFT_TOKENS = 15
++
++
++class JumpSpecSpeculatorConfig(SpeculatorConfig):
++    """Drafts with the target's own final layers plus a LoRA adapter, so there is no
++    draft checkpoint in the usual sense: `model` is the adapter."""
++
++    base_method = "jumpspec"
++    speculator_class = (
++        "vllm.v1.worker.gpu.spec_decode.jumpspec.speculator.JumpSpecSpeculator"
++    )
++    uses_target_hidden_states = True
++    parallel_drafting = True
++    supports_draft_weight_updates = False
++
++    @classmethod
++    def configure(cls, spec: "SpeculativeConfig") -> None:
++        # Imported here because this module is imported in every process.
++        from vllm.config import SpeculativeConfig
++        from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import (
++            load_jumpspec_config,
++            resolve_jumpspec_path,
++        )
++
++        if spec.model in (None, cls.base_method):
++            raise ValueError(
++                "JumpSpec needs an adapter: set `model` in the speculative config to "
++                "an adapter folder or Hub repo id."
++            )
++        load_config = spec.draft_load_config
++        path = resolve_jumpspec_path(
++            spec.model,
++            spec.revision,
++            cache_dir=load_config.download_dir if load_config else None,
++        )
++        adapter = load_jumpspec_config(path)
++
++        target = spec.target_model_config
++        text_config = target.hf_text_config
++        for name in ("num_hidden_layers", "hidden_size"):
++            trained, actual = getattr(adapter, name), getattr(text_config, name)
++            if trained != actual:
++                raise ValueError(
++                    f"The JumpSpec adapter {spec.model} was trained for a target with "
++                    f"{name}={trained} ({adapter.base_model_name_or_path}), but "
++                    f"{target.model} has {actual}. Set `model` in the speculative "
++                    "config to an adapter for this target."
++                )
++        if spec.num_speculative_tokens is None:
++            spec.num_speculative_tokens = adapter.block_size
++        elif spec.num_speculative_tokens > adapter.block_size:
++            raise ValueError(
++                f"num_speculative_tokens={spec.num_speculative_tokens} is more than "
++                f"the {adapter.block_size} tokens the JumpSpec adapter {spec.model} "
++                f"was trained to draft. Set it to 1..{adapter.block_size}."
++            )
++
++        spec.prompt_lookup_max = 0
++        spec.prompt_lookup_min = 0
++        # A copy under the adapter's path: weight reloading takes a draft at the
++        # target's path for one stored in the target's checkpoint.
++        spec.draft_model_config = copy.copy(target)
++        spec.draft_model_config.model = path
++        spec.draft_tensor_parallel_size = SpeculativeConfig._verify_and_get_draft_tp(
++            spec.target_parallel_config, spec.draft_tensor_parallel_size
++        )
++        spec.draft_decode_context_parallel_size = (
++            SpeculativeConfig._verify_and_get_draft_dcp(
++                spec.target_parallel_config, spec.draft_decode_context_parallel_size
++            )
++        )
++        spec.draft_parallel_config = spec.target_parallel_config
++
++    @classmethod
++    def apply_options(cls, spec: "SpeculativeConfig") -> None:
++        from vllm.config import LoadConfig
++
++        if spec.draft_sample_method != "greedy":
++            raise ValueError(
++                "JumpSpec drafts are greedy. Set draft_sample_method='greedy' or "
++                "leave it unset."
++            )
++        if spec.rejection_sample_method != "standard":
++            raise ValueError(
++                "JumpSpec supports only standard rejection sampling. Set "
++                "rejection_sample_method='standard' or leave it unset."
++            )
++        # The draft pass uses the target's layers and KV cache, so none of the
++        # settings of a separate draft model apply.
++        for option in (
++            "enable_adaptive_verification",
++            "num_speculative_tokens_per_batch_size",
++            "prefill_skip_draft_verification",
++            "use_local_argmax_reduction",
++            "quantization",
++            "moe_backend",
++            "attention_backend",
++            "kv_cache_dtype",
++            "max_model_len",
++        ):
++            if getattr(spec, option):
++                raise ValueError(
++                    f"JumpSpec does not support {option}. Remove it from the "
++                    "speculative config."
++                )
++        load_config = spec.draft_load_config
++        if load_config and replace(load_config, download_dir=None) != LoadConfig():
++            raise ValueError(
++                "JumpSpec reads its adapter from safetensors and supports only "
++                "download_dir in draft_load_config."
++            )
++
++    @classmethod
++    def unsupported_settings(cls, vllm_config: "VllmConfig") -> list[str]:
++        """What to change in `vllm_config` before JumpSpec can run, if anything."""
++        from vllm.platforms import current_platform
++
++        model_config = vllm_config.model_config
++        parallel_config = vllm_config.parallel_config
++        cache_config = vllm_config.cache_config
++        offload_config = vllm_config.offload_config
++        spec_config = vllm_config.speculative_config
++        assert spec_config is not None
++        is_hybrid = model_config.is_hybrid
++        checks = [
++            (not current_platform.is_cuda(), "run on a CUDA device"),
++            (
++                model_config.architecture not in SUPPORTED_ARCHITECTURES,
++                (
++                    "use a target with architecture "
++                    f"{' or '.join(SUPPORTED_ARCHITECTURES)} "
++                    f"(got {model_config.architecture})"
++                ),
++            ),
++            (
++                getattr(model_config.hf_text_config, "layer_scale", False),
++                "use a target without layer_scale",
++            ),
++            (
++                model_config.quantization is not None,
++                f"use an unquantized target (got {model_config.quantization})",
++            ),
++            (
++                model_config.dtype != torch.bfloat16,
++                f"set --dtype bfloat16 (got {model_config.dtype})",
++            ),
++            (
++                model_config.head_dtype != model_config.dtype,
++                (
++                    "remove head_dtype from --hf-overrides "
++                    f"(got {model_config.head_dtype})"
++                ),
++            ),
++            (model_config.supports_multimodal_inputs, "set --language-model-only"),
++            (
++                parallel_config.world_size_across_dp != 1,
++                (
++                    "use one GPU: set the tensor, pipeline, data and context parallel "
++                    "sizes to 1"
++                ),
++            ),
++            (parallel_config.use_ubatching, "remove --enable-dbo and --ubatch-size"),
++            (vllm_config.lora_config is not None, "remove --enable-lora"),
++            (cache_config.use_replayssm, "remove --use-replayssm"),
++            (
++                is_hybrid and cache_config.enable_prefix_caching,
++                "set --no-enable-prefix-caching for this hybrid target",
++            ),
++            (
++                is_hybrid
++                and spec_config.num_speculative_tokens > MAX_HYBRID_DRAFT_TOKENS,
++                (
++                    "set num_speculative_tokens to at most "
++                    f"{MAX_HYBRID_DRAFT_TOKENS} for this hybrid target"
++                ),
++            ),
++            (
++                is_hybrid and envs.VLLM_BATCH_INVARIANT,
++                "unset VLLM_BATCH_INVARIANT for this hybrid target",
++            ),
++            (
++                vllm_config.kv_transfer_config is not None
++                or cache_config.kv_offloading_size is not None,
++                "remove --kv-transfer-config and --kv-offloading-size",
++            ),
++            (vllm_config.ec_transfer_config is not None, "remove --ec-transfer-config"),
++            (
++                offload_config.uva.cpu_offload_gb > 0
++                or offload_config.prefetch.offload_group_size > 0,
++                "remove --cpu-offload-gb and --offload-group-size",
++            ),
++        ]
++        return [change for needed, change in checks if needed]
++
++    @property
++    def uses_aux_hidden_states(self) -> bool:
++        return True
++
++    @property
++    def num_lookahead_tokens(self) -> int:
++        # The draft rows write K/V at the positions the next step verifies.
++        return self.num_speculative_tokens
++
++    def max_num_draft_seqs(self, max_num_batched_tokens: int) -> int | None:
++        return max_num_batched_tokens // self.num_speculative_tokens
++
++    @property
++    def adapter_config(self) -> "JumpSpecConfig":
++        from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import (
++            load_jumpspec_config,
++        )
++
++        return load_jumpspec_config(self.spec_config.draft_model_config.model)
++
++    def hash_factors(self) -> list[Any]:
++        # The target's compiled graph outputs the residual entering this layer.
++        return [self.adapter_config.draft_start_layer]
+diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py
+new file mode 100644
+index 0000000..113dd1d
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py
+@@ -0,0 +1,131 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The JumpSpec draft pass: the target's final layers, started from its own state."""
++
++from typing import Any
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from vllm.forward_context import get_forward_context
++from vllm.model_executor.models.interfaces import get_eagle_decoder
++from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
++from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import JumpSpecCheckpoint
++from vllm.v1.worker.gpu.spec_decode.jumpspec.lora import (
++    build_draft_layer,
++    is_gdn_layer,
++)
++
++
++def select_start_state(
++    aux: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    num_rejected: torch.Tensor,
++    out: torch.Tensor,
++) -> None:
++    """Copy each request's row of `aux` at its last accepted token into `out`.
++
++    aux: [tokens, H], the residual entering the draft start layer
++    query_start_loc: [at least requests + 1]
++    num_rejected: [requests], 0 for a prefill, whose last row is then taken
++    """
++    num_reqs = num_rejected.shape[0]
++    rows = query_start_loc[1 : num_reqs + 1] - 1 - num_rejected
++    out[:num_reqs].copy_(aux.index_select(0, rows))
++
++
++class JumpSpecDraftModel(nn.Module):
++    """Runs the target's layers `draft_start_layer ..` with LoRA on one block of
++    `num_draft_tokens` rows per request.
++
++    Row m of a request sits m + 1 positions after its last accepted token and
++    predicts the token at the position after that. The target's parameters are held
++    by reference and are not parameters of this module.
++    """
++
++    def __init__(
++        self, target: nn.Module, adapter: JumpSpecCheckpoint, num_draft_tokens: int
++    ):
++        super().__init__()
++        config = adapter.config
++        # The mixin does not declare the attributes every decoder has.
++        decoder: Any = get_eagle_decoder(target)
++        if decoder is None:
++            raise ValueError(f"JumpSpec does not support {type(target).__name__}.")
++        if len(decoder.layers) != config.num_hidden_layers:
++            raise ValueError(
++                f"JumpSpec adapter was trained for {config.num_hidden_layers} layers, "
++                f"the target has {len(decoder.layers)}."
++            )
++        if not 1 <= num_draft_tokens <= config.block_size:
++            raise ValueError(
++                f"JumpSpec adapter drafts 1 to {config.block_size} tokens, not "
++                f"{num_draft_tokens}."
++            )
++        self.num_draft_tokens = num_draft_tokens
++        self.layers = [
++            build_draft_layer(decoder.layers[i], i, adapter)
++            for i in range(config.draft_start_layer, config.num_hidden_layers)
++        ]
++        self.gdn_layer_names = [
++            layer.linear_attn.prefix for layer in self.layers if is_gdn_layer(layer)
++        ]
++        # Not registered as submodules: the parameters stay the target's.
++        object.__setattr__(self, "target", target)
++        object.__setattr__(self, "embed_tokens", decoder.embed_tokens)
++        object.__setattr__(self, "final_norm", decoder.norm)
++        object.__setattr__(
++            self,
++            "lm_head",
++            getattr(target, "language_model", target).lm_head,
++        )
++        like = {"device": decoder.norm.weight.device, "dtype": torch.float32}
++        self.slot_embed = adapter.slot_embed[:num_draft_tokens].to(**like)
++        self.bonus_lora_a = adapter.bonus.a.to(**like)
++        self.bonus_lora_b = adapter.bonus.b.to(**like)
++
++    def start_rows(self, h: torch.Tensor, bonus_ids: torch.Tensor) -> torch.Tensor:
++        """The residual entering the first draft layer, [requests * K, H].
++
++        h: [requests, H], the target's residual there at the last accepted token
++        bonus_ids: [requests], the token sampled after it
++        """
++        embeds = self.embed_tokens(bonus_ids).to(torch.float32)
++        bonus = F.linear(F.linear(embeds, self.bonus_lora_a), self.bonus_lora_b)
++        rows = h.to(torch.float32)[:, None] + self.slot_embed + bonus[:, None]
++        # A new tensor on every pass: the layers' norms update the residual in place.
++        return rows.flatten(0, 1).to(h.dtype)
++
++    def forward(
++        self, positions: torch.Tensor, h: torch.Tensor, bonus_ids: torch.Tensor
++    ) -> torch.Tensor:
++        """The residual after the last layer, before the final norm."""
++        self._check_gdn_metadata()
++        hidden_states = self.start_rows(h, bonus_ids)
++        residual = None
++        for layer in self.layers:
++            hidden_states, residual = layer(
++                positions=positions, hidden_states=hidden_states, residual=residual
++            )
++        return hidden_states + residual
++
++    def compute_logits(self, pre_norm: torch.Tensor) -> torch.Tensor:
++        return self.target.compute_logits(self.final_norm(pre_norm))
++
++    def _check_gdn_metadata(self) -> None:
++        """Refuse a pass that would store into the target's GDN state."""
++        attn_metadata = get_forward_context().attn_metadata
++        # Memory profiling runs without metadata, and then without any GDN state.
++        if not self.gdn_layer_names or attn_metadata is None:
++            return
++        assert isinstance(attn_metadata, dict)
++        for name in self.gdn_layer_names:
++            metadata = attn_metadata.get(name)
++            if not isinstance(metadata, GDNAttentionMetadata):
++                raise RuntimeError(f"No GDN metadata for draft layer {name}.")
++            if not metadata.is_read_only:
++                raise RuntimeError(
++                    f"The draft pass would store into the GDN state of {name}. Pass "
++                    "its metadata through read_only_spec_metadata."
++                )
+diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py
+new file mode 100644
+index 0000000..6c533b3
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py
+@@ -0,0 +1,204 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++#
++# The gated transition and its scoring are adapted from
++# https://github.com/Tencent/DSpine (Apache-2.0)
++# Copyright (C) 2026 Tencent
++# and the DSpine training code in https://github.com/sgl-project/SpecForge (MIT)
++# Copyright (c) 2025 sgl-project
++"""JumpSpec's refinement head.
++
++The draft layers propose all slots in parallel, so a slot does not know which token
++the previous slot took. The head keeps the top-k candidates of every slot, rescores
++them given each candidate of the previous slot, and walks the best chain.
++
++DSpine's `AdjacentCausalInjection` cannot be reused: it normalizes the readout's input
++and refines in float32, which JumpSpec heads are not trained with and which changes
++some drafts.
++"""
++
++import math
++from collections.abc import Callable
++
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++
++from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import JumpSpecHeadConfig
++
++_CODE_CHUNK = 8192
++# Largest difference between a recomputed token code and the adapter's, both float32.
++_CODE_TOLERANCE = 1e-5
++# Requests scored at once. Scoring holds top_k hidden states per slot, which at a
++# large max_num_seqs would outweigh the draft pass itself.
++_REQUEST_CHUNK = 64
++
++
++class JumpSpecHead(nn.Module):
++    basis_directions: torch.Tensor
++    basis_values: torch.Tensor
++    basis_mean: torch.Tensor
++    codes: torch.Tensor
++
++    def __init__(
++        self,
++        config: JumpSpecHeadConfig,
++        state: dict[str, torch.Tensor],
++        lm_head: nn.Module,
++        final_norm: Callable[[torch.Tensor], torch.Tensor],
++        vocab_size: int,
++    ) -> None:
++        super().__init__()
++        self.top_k = config.top_k
++        self.sqrt_rank = math.sqrt(config.rank)
++        # The target's own modules, kept out of this module's parameters.
++        self._target = (lm_head, final_norm)
++        self.vocab_size = vocab_size
++
++        weight = self.lm_head_weight
++        hidden, rank, message = weight.shape[1], config.rank, config.message_size
++        if not 1 <= self.top_k <= vocab_size:
++            raise ValueError(
++                f"JumpSpec head top_k {self.top_k} is outside 1..{vocab_size}."
++            )
++        shapes = {
++            "readout": (rank, hidden),
++            "write": (hidden, message),
++            "message": (message, rank),
++            "receiver_gate": (message, rank),
++            "predecessor_gate": (message, rank),
++            "bias": (message,),
++            "basis.directions": (hidden, rank),
++            "basis.values": (rank,),
++            "basis.mean": (hidden,),
++        }
++        num_checks = max(1, len(state.get("basis.check_tokens", ())))
++        check_shapes = {
++            "basis.check_tokens": (num_checks,),
++            "basis.check_codes": (num_checks, rank),
++        }
++        expected = shapes | check_shapes
++        if set(state) != set(expected):
++            raise ValueError(
++                f"JumpSpec head has tensors {sorted(state)}, expected "
++                f"{sorted(expected)}."
++            )
++        for name, shape in expected.items():
++            if tuple(state[name].shape) != shape:
++                raise ValueError(
++                    f"JumpSpec head tensor {name} has shape "
++                    f"{tuple(state[name].shape)}, expected {shape}."
++                )
++        for name in shapes:
++            dtype = torch.float64 if name.startswith("basis.") else weight.dtype
++            self.register_buffer(
++                name.replace(".", "_"),
++                state[name].to(device=weight.device, dtype=dtype),
++                persistent=False,
++            )
++        self._check_target(state["basis.check_tokens"], state["basis.check_codes"])
++        self.register_buffer(
++            "codes", weight.new_empty(vocab_size, rank), persistent=False
++        )
++        self.refresh_codes()
++
++    @property
++    def lm_head_weight(self) -> torch.Tensor:
++        # Without the rows vLLM adds to pad the vocabulary.
++        return self._target[0].weight[: self.vocab_size]
++
++    def _token_codes(self, rows: torch.Tensor) -> torch.Tensor:
++        """Unit-norm float64 codes of LM head rows in the adapter's whitened basis."""
++        centered = F.normalize(rows.double(), dim=-1) - self.basis_mean
++        whitened = centered @ self.basis_directions / self.basis_values.sqrt()
++        return F.normalize(whitened, dim=-1)
++
++    @torch.no_grad()
++    def _check_target(self, tokens: torch.Tensor, codes: torch.Tensor) -> None:
++        """Refuse another target of the same shape, which would otherwise only show
++        as a low acceptance rate."""
++        if not 0 <= tokens.min() <= tokens.max() < self.vocab_size:
++            reason = f"it needs more than this target's {self.vocab_size} tokens"
++        else:
++            rows = self.lm_head_weight[tokens.to(self.lm_head_weight.device)]
++            found = self._token_codes(rows).float()
++            gap = (found - codes.to(found)).abs().max().item()
++            if gap <= _CODE_TOLERANCE:
++                return
++            reason = f"its token codes differ from this LM head's by up to {gap:.2g}"
++        raise ValueError(
++            f"The JumpSpec adapter was trained for another target: {reason}. Set "
++            "`model` in the speculative config to an adapter for this target."
++        )
++
++    @torch.no_grad()
++    def refresh_codes(self) -> None:
++        """Recompute the code of every token. In place, since CUDA graphs read the
++        buffer."""
++        for start in range(0, self.vocab_size, _CODE_CHUNK):
++            rows = self.lm_head_weight[start : start + _CODE_CHUNK]
++            self.codes[start : start + _CODE_CHUNK] = self._token_codes(rows)
++
++    def candidates(self, logits: torch.Tensor) -> torch.Tensor:
++        """Top-k ids per slot. The first is the argmax even on ties, so a head that
++        changes nothing reproduces the greedy draft."""
++        candidates = logits.topk(self.top_k, dim=-1).indices
++        best = logits.argmax(dim=-1, keepdim=True)
++        # topk may order ties differently: swap the argmax with the first entry. If
++        # it is not listed at all, it replaces the first entry.
++        position = (candidates == best).long().argmax(dim=-1, keepdim=True)
++        candidates = candidates.scatter(-1, position, candidates[..., :1])
++        return torch.cat([best, candidates[..., 1:]], dim=-1)
++
++    def scores(
++        self, hidden: torch.Tensor, senders: torch.Tensor, candidates: torch.Tensor
++    ) -> torch.Tensor:
++        """`hidden` [N, K, H] before the final norm, `senders` [N, K, S] and
++        `candidates` [N, K, C] -> float32 scores [N, K, S, C]."""
++        final_norm = self._target[1]
++        receiver = self.sqrt_rank * F.normalize(
++            F.linear(hidden, self.readout).float(), dim=-1
++        )
++        receiver_gate = F.linear(receiver.to(hidden.dtype), self.receiver_gate)
++        sender = self.sqrt_rank * F.embedding(senders, self.codes)
++        gate = torch.sigmoid(
++            receiver_gate.unsqueeze(-2)
++            + F.linear(sender, self.predecessor_gate)
++            + self.bias
++        )
++        update = F.linear(gate * F.linear(sender, self.message), self.write)
++        rms = torch.linalg.vector_norm(
++            hidden.float(), dim=-1, keepdim=True
++        ) / math.sqrt(hidden.shape[-1])
++        refined = hidden.unsqueeze(-2) + rms.to(hidden.dtype).unsqueeze(-2) * update
++        # Fused norm kernels take [tokens, H] only.
++        refined = final_norm(refined.flatten(0, -2)).view_as(refined)
++        rows = F.embedding(candidates, self.lm_head_weight)
++        return torch.einsum("nksh,nkch->nksc", refined, rows).float()
++
++    def forward(
++        self, hidden: torch.Tensor, logits: torch.Tensor, bonus_ids: torch.Tensor
++    ) -> torch.Tensor:
++        """`hidden` [N, K, H] before the final norm, `logits` [N, K, V] and
++        `bonus_ids` [N] -> draft ids [N, K]."""
++        candidates = self.candidates(logits)
++        # The bonus token sends to the first slot, whichever lane is read there.
++        first = bonus_ids[:, None, None].expand(-1, 1, self.top_k)
++        senders = torch.cat([first, candidates[:, :-1]], dim=1)
++        # Each sender's best candidate: [N, K, S].
++        choices = torch.cat(
++            [
++                self.scores(*chunk).argmax(dim=-1)
++                for chunk in zip(
++                    hidden.split(_REQUEST_CHUNK),
++                    senders.split(_REQUEST_CHUNK),
++                    candidates.split(_REQUEST_CHUNK),
++                )
++            ]
++        )
++        lane = choices.new_zeros(choices.shape[0], 1)
++        chain = []
++        for slot in range(choices.shape[1]):
++            lane = choices[:, slot].gather(1, lane)
++            chain.append(lane)
++        return candidates.gather(2, torch.stack(chain, dim=1)).squeeze(-1)
+diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py
+new file mode 100644
+index 0000000..2f00404
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py
+@@ -0,0 +1,165 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""LoRA views of target decoder layers.
++
++A draft layer is a shallow copy of a target layer: it shares the parameters, the
++attention module and therefore the KV slots, and only its projections differ. The
++target layer is never modified.
++"""
++
++import copy
++import types
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import (
++    JumpSpecCheckpoint,
++    LoRAFactors,
++)
++
++_FORWARD_HOOK_TABLES = (
++    "_forward_hooks",
++    "_forward_hooks_with_kwargs",
++    "_forward_hooks_always_called",
++    "_forward_pre_hooks",
++    "_forward_pre_hooks_with_kwargs",
++)
++
++
++class LoRALinear(nn.Module):
++    """A target projection plus the LoRA deltas of the Hugging Face projections
++    that are fused into it, given in output order with their output widths."""
++
++    # The deltas read the activation itself, not one quantized for `base`.
++    requires_unquantized_input = True
++
++    def __init__(
++        self, base: nn.Module, parts: list[tuple[LoRAFactors, int]], scale: float
++    ):
++        super().__init__()
++        out_features, in_features = base.weight.shape
++        widths = [width for _, width in parts]
++        if sum(widths) != out_features:
++            raise ValueError(
++                f"JumpSpec LoRA widths {widths} do not cover a projection with "
++                f"{out_features} outputs."
++            )
++        for factors, width in parts:
++            if factors.b.shape[0] != width or factors.a.shape[1] != in_features:
++                raise ValueError(
++                    f"JumpSpec LoRA factors {tuple(factors.b.shape)} x "
++                    f"{tuple(factors.a.shape)} do not fit a {width} x {in_features} "
++                    "slice of the projection."
++                )
++        # Not registered as a submodule: the parameters stay the target's.
++        object.__setattr__(self, "base", base)
++        like = {"device": base.weight.device, "dtype": base.weight.dtype}
++        self.ranks = [factors.a.shape[0] for factors, _ in parts]
++        self.lora_a = torch.cat([factors.a for factors, _ in parts]).to(**like)
++        self.lora_b = [
++            (factors.b.to(torch.float32) * scale).to(**like) for factors, _ in parts
++        ]
++
++    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
++        output, bias = self.base(x)
++        down = F.linear(x, self.lora_a).split(self.ranks, dim=-1)
++        deltas = [F.linear(d, b) for d, b in zip(down, self.lora_b, strict=True)]
++        delta = deltas[0] if len(deltas) == 1 else torch.cat(deltas, dim=-1)
++        return output + delta, bias
++
++
++def _shallow_copy(module: nn.Module) -> nn.Module:
++    """A module with its own submodule table over the same parameters."""
++    clone = copy.copy(module)
++    clone.__dict__["_modules"] = dict(module._modules)
++    # copy.copy shares the hook tables, and the target's hooks must not see draft
++    # passes.
++    for name in _FORWARD_HOOK_TABLES:
++        clone.__dict__[name] = type(module.__dict__[name])()
++    # A method stored on the instance is bound to the target and would run its
++    # projections.
++    for name, value in vars(module).items():
++        if isinstance(value, types.MethodType) and value.__self__ is module:
++            clone.__dict__[name] = types.MethodType(value.__func__, clone)
++    return clone
++
++
++def is_gdn_layer(layer: nn.Module) -> bool:
++    return "linear_attn" in layer._modules
++
++
++def _fused_projections(layer: nn.Module) -> dict[str, list[tuple[str, int]]]:
++    """Projections that carry LoRA: submodule path -> the Hugging Face projections
++    fused into it, in output order, with their output widths.
++
++    The widths are not the layer's own output partitions: `in_proj_qkvz` has four of
++    them for the two projections `in_proj_qkv` and `in_proj_z`.
++    """
++    projections: dict[str, list[tuple[str, int]]]
++    if is_gdn_layer(layer):
++        gdn = layer.linear_attn
++        if gdn.gqa_interleaved_layout:
++            raise ValueError("JumpSpec does not support the interleaved GDN layout.")
++        if gdn.use_replayssm or gdn.gdn_decode_kernel not in ("cuda", "triton"):
++            raise ValueError(
++                "JumpSpec drafts from the GDN state of the last accepted token, "
++                "which only the CUDA and Triton GDN kernels without ReplaySSM can "
++                "read without storing."
++            )
++        projections = {
++            "linear_attn.in_proj_qkvz": [
++                ("linear_attn.in_proj_qkv", 2 * gdn.key_dim + gdn.value_dim),
++                ("linear_attn.in_proj_z", gdn.value_dim),
++            ],
++            "linear_attn.out_proj": [
++                ("linear_attn.out_proj", gdn.out_proj.weight.shape[0])
++            ],
++        }
++    else:
++        attn = layer.self_attn
++        # A gated query projection returns [query | gate] for each head.
++        gate = getattr(attn, "attn_output_gate", False)
++        projections = {
++            "self_attn.qkv_proj": [
++                ("self_attn.q_proj", attn.q_size * (2 if gate else 1)),
++                ("self_attn.k_proj", attn.kv_size),
++                ("self_attn.v_proj", attn.kv_size),
++            ],
++            "self_attn.o_proj": [("self_attn.o_proj", attn.o_proj.weight.shape[0])],
++        }
++    mlp = layer.mlp
++    if "gate_up_proj" not in mlp._modules:
++        raise ValueError(f"JumpSpec does not support {type(mlp).__name__} layers.")
++    half = mlp.gate_up_proj.weight.shape[0] // 2
++    projections["mlp.gate_up_proj"] = [("mlp.gate_proj", half), ("mlp.up_proj", half)]
++    projections["mlp.down_proj"] = [("mlp.down_proj", mlp.down_proj.weight.shape[0])]
++    return projections
++
++
++def build_draft_layer(
++    layer: nn.Module, layer_id: int, adapter: JumpSpecCheckpoint
++) -> nn.Module:
++    """A copy of target layer `layer_id` whose projections add the adapter's LoRA."""
++    projections = _fused_projections(layer)
++    expected = {name for parts in projections.values() for name, _ in parts}
++    found = {name for index, name in adapter.lora if index == layer_id}
++    if found != expected:
++        raise ValueError(
++            f"JumpSpec adapter has LoRA for {sorted(found)} in layer {layer_id}, "
++            f"expected {sorted(expected)}."
++        )
++
++    draft = _shallow_copy(layer)
++    for path, parts in projections.items():
++        parent_name, name = path.split(".")
++        if draft._modules[parent_name] is layer._modules[parent_name]:
++            draft._modules[parent_name] = _shallow_copy(layer._modules[parent_name])
++        parent = draft._modules[parent_name]
++        parent._modules[name] = LoRALinear(
++            parent._modules[name],
++            [(adapter.lora[layer_id, part], width) for part, width in parts],
++            adapter.config.lora_scale,
++        )
++    return draft
+diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/speculator.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/speculator.py
+new file mode 100644
+index 0000000..6facd07
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/speculator.py
+@@ -0,0 +1,412 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from typing import Any
++
++import torch
++import torch.nn as nn
++
++from vllm.config import VllmConfig
++from vllm.config.compilation import CUDAGraphMode
++from vllm.forward_context import BatchDescriptor, set_forward_context
++from vllm.logger import init_logger
++from vllm.model_executor.models.interfaces import supports_eagle3
++from vllm.model_executor.models.utils import extract_layer_index
++from vllm.v1.attention.backend import AttentionCGSupport
++from vllm.v1.attention.backends.gdn_attn import (
++    GDNAttentionMetadata,
++    check_read_only_spec,
++    read_only_spec_metadata,
++)
++from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
++from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
++from vllm.v1.worker.gpu.block_table import BlockTables
++from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
++from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
++from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
++from vllm.v1.worker.gpu.model_states.interface import ModelState
++from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
++    MambaHybridAttnMetadata,
++    MambaHybridModelState,
++)
++from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
++from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inputs
++from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import load_jumpspec_checkpoint
++from vllm.v1.worker.gpu.spec_decode.jumpspec.config import JumpSpecSpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.jumpspec.draft_model import (
++    JumpSpecDraftModel,
++    select_start_state,
++)
++from vllm.v1.worker.gpu.spec_decode.jumpspec.head import JumpSpecHead
++from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
++from vllm.v1.worker.utils import AttentionGroup
++
++logger = init_logger(__name__)
++
++
++class JumpSpecModel(nn.Module):
++    """The draft pass over the target's final layers and the refinement head."""
++
++    def __init__(self, draft_layers: JumpSpecDraftModel, head: JumpSpecHead) -> None:
++        super().__init__()
++        self.draft_layers = draft_layers
++        self.head = head
++
++    def forward(
++        self,
++        positions: torch.Tensor,
++        start_state: torch.Tensor,
++        bonus_ids: torch.Tensor,
++    ) -> torch.Tensor:
++        """[N * K] positions, [N, H] start states and [N] bonus tokens -> [N, K]
++        draft ids."""
++        num_reqs = bonus_ids.shape[0]
++        hidden = self.draft_layers(positions, start_state, bonus_ids)
++        logits = self.draft_layers.compute_logits(hidden)
++        return self.head(
++            hidden.unflatten(0, (num_reqs, -1)),
++            logits.unflatten(0, (num_reqs, -1)),
++            bonus_ids,
++        )
++
++    def refresh_derived_weights(self) -> None:
++        """Called after the target's weights, and so its LM head, were replaced."""
++        self.head.refresh_codes()
++
++
++class JumpSpecSpeculator(DraftModelSpeculator):
++    """Drafts a block of K tokens in one pass over the target's final layers.
++
++    The pass starts from the target's own residual at the last accepted token, so it
++    needs no prefill or KV cache of its own. Its rows sit at the positions the next
++    step verifies and write their K/V there, which that step overwrites.
++    """
++
++    cudagraph_manager: DFlashCudaGraphManager
++
++    def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
++        changes = JumpSpecSpeculatorConfig.unsupported_settings(vllm_config)
++        if changes:
++            raise ValueError(
++                "JumpSpec does not support this configuration. To use it: "
++                + "; ".join(changes)
++                + "."
++            )
++        super().__init__(vllm_config, device)
++        self.num_query_per_req = self.num_speculative_steps
++        self.start_state = torch.zeros(
++            self.max_num_reqs, self.hidden_size, dtype=self.dtype, device=device
++        )
++        # Outputs of prepare_dflash_inputs that this drafter does not read.
++        max_num_samples = self.max_num_reqs * self.num_speculative_steps
++        self._unused_context = [
++            torch.zeros(self.max_num_tokens, dtype=torch.int64, device=device)
++            for _ in range(2)
++        ]
++        self._unused_samples = [
++            torch.zeros(max_num_samples, dtype=torch.int64, device=device)
++            for _ in range(3)
++        ]
++
++    def load_draft_model(
++        self, target_model: nn.Module, target_attn_layer_names: set[str]
++    ) -> nn.Module:
++        adapter = load_jumpspec_checkpoint(self.draft_model_config.model)
++        first, last = adapter.config.draft_start_layer, adapter.config.num_hidden_layers
++        assert supports_eagle3(target_model)
++        # The residual entering the first draft layer is the pass's start state.
++        target_model.set_aux_hidden_state_layers((first,))
++        self._draft_layer_names = {
++            name
++            for name in target_attn_layer_names
++            if extract_layer_index(name) >= first
++        }
++        draft_layers = JumpSpecDraftModel(
++            target_model, adapter, self.num_speculative_steps
++        )
++        head = JumpSpecHead(
++            adapter.config.head,
++            adapter.head,
++            lm_head=draft_layers.lm_head,
++            final_norm=draft_layers.final_norm,
++            vocab_size=self.vocab_size,
++        )
++        logger.info(
++            "JumpSpec drafts %d tokens per step with target layers %d-%d.",
++            self.num_speculative_steps,
++            first,
++            last - 1,
++        )
++        return JumpSpecModel(draft_layers, head)
++
++    def set_attn(
++        self,
++        model_state: ModelState,
++        kv_cache_config: KVCacheConfig,
++        block_tables: BlockTables,
++        target_input_buffers: InputBuffers,
++        target_attn_groups: list[list[AttentionGroup]],
++        kernel_block_sizes: list[int],
++        attn_layer_names: set[str] | None = None,
++    ) -> None:
++        super().set_attn(
++            model_state,
++            kv_cache_config,
++            block_tables,
++            target_input_buffers,
++            target_attn_groups,
++            kernel_block_sizes,
++            attn_layer_names=self._draft_layer_names,
++        )
++        is_recurrent = {
++            gid: isinstance(groups[0].kv_cache_spec, MambaSpec)
++            for gid, groups in enumerate(self.attn_groups)
++            if groups
++        }
++        self._kv_group_ids = [gid for gid, value in is_recurrent.items() if not value]
++        self._has_recurrent_layers = any(is_recurrent.values())
++        assert self._kv_group_ids, "JumpSpec found no attention layers to draft with."
++
++    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
++        wants_full = cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
++        supports_full = (
++            self.attn_cg_support.min_cg_support.value
++            >= AttentionCGSupport.UNIFORM_BATCH.value
++        )
++        if wants_full and not supports_full:
++            logger.warning(
++                "JumpSpec draft attention (%s) does not support full CUDA graphs; "
++                "running the draft eagerly.",
++                self.attn_cg_support.min_cg_attn_backend,
++            )
++        self.cudagraph_manager = DFlashCudaGraphManager(
++            self.vllm_config,
++            self.device,
++            CUDAGraphMode.FULL_DECODE_ONLY
++            if wants_full and supports_full
++            else CUDAGraphMode.NONE,
++            decode_query_lens={self.num_query_per_req: self.max_num_reqs},
++        )
++
++    def capture(self) -> None:
++        logger.info("Capturing model for JumpSpec speculator...")
++        self.cudagraph_manager.capture(
++            self._generate_draft,
++            self.input_buffers,
++            self.block_tables,
++            self.attn_groups,
++            self.kv_cache_config,
++            self.max_model_len,
++            causal=True,
++            prepare_forward=lambda num_reqs, attn_metadata: None,
++            progress_bar_desc="Capturing jumpspec CUDA graphs",
++        )
++
++    @torch.inference_mode()
++    def _generate_draft(
++        self,
++        num_reqs: int,
++        num_tokens: int,
++        attn_metadata: dict[str, Any] | None,
++        slot_mappings: dict[str, torch.Tensor] | None,
++        num_tokens_across_dp: torch.Tensor | None,
++        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
++    ) -> None:
++        assert num_tokens == num_reqs * self.num_query_per_req
++        # The first row of each request holds the bonus token.
++        bonus_ids = (
++            self.input_buffers.input_ids[: num_tokens : self.num_query_per_req]
++            .long()
++            .clamp(0, self.vocab_size - 1)
++        )
++        with set_forward_context(
++            _read_only(attn_metadata),
++            self.vllm_config,
++            num_tokens=num_tokens,
++            cudagraph_runtime_mode=cudagraph_runtime_mode,
++            num_tokens_across_dp=num_tokens_across_dp,
++            slot_mapping=slot_mappings,
++            batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
++            is_padding=self.input_buffers.is_padding[:num_tokens],
++        ):
++            self.draft_tokens[:num_reqs] = self.model(
++                self.input_buffers.positions[:num_tokens],
++                self.start_state[:num_reqs],
++                bonus_ids,
++            )
++
++    def _build_draft_metadata(
++        self,
++        input_batch: InputBatch,
++        num_reqs: int,
++        batch_desc: BatchExecutionDescriptor,
++    ) -> dict[str, Any]:
++        recurrent_metadata = None
++        if self._has_recurrent_layers:
++            assert isinstance(self.model_state, MambaHybridModelState)
++            # A non-negative draft count selects the path that reads the state at
++            # the last accepted token. Graph padding rows must not take it.
++            num_draft_tokens = torch.full(
++                (batch_desc.num_reqs or num_reqs,), -1, dtype=torch.int32
++            )
++            num_draft_tokens[:num_reqs] = self.num_query_per_req - 1
++            recurrent_metadata = MambaHybridAttnMetadata(
++                is_prefilling=self.draft_is_prefilling,
++                num_accepted_tokens=self.model_state.num_accepted_tokens_gpu[
++                    input_batch.idx_mapping[:num_reqs]
++                ],
++                num_decode_draft_tokens_cpu=num_draft_tokens,
++            )
++        attn_metadata = self._build_uniform_attn_metadata(
++            num_reqs=num_reqs,
++            batch_desc=batch_desc,
++            num_query_per_req=self.num_query_per_req,
++            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
++            step=self.num_query_per_req,
++            causal=True,
++            model_specific_attn_metadata=recurrent_metadata,
++        )
++        assert attn_metadata is not None
++        # A graph replay does not repeat the checks made at capture.
++        for metadata in {id(m): m for m in attn_metadata.values()}.values():
++            if isinstance(metadata, GDNAttentionMetadata):
++                check_read_only_spec(metadata)
++        return attn_metadata
++
++    @torch.inference_mode()
++    def propose(
++        self,
++        input_batch: InputBatch,
++        attn_metadata: dict[str, Any],
++        slot_mappings: dict[str, torch.Tensor],
++        # [num_tokens, hidden_size]
++        last_hidden_states: torch.Tensor,
++        # num_layers x [num_tokens, hidden_size]
++        aux_hidden_states: list[torch.Tensor] | None,
++        # [num_reqs]
++        num_sampled: torch.Tensor,
++        # [num_reqs]
++        num_rejected: torch.Tensor,
++        # [max_num_reqs]
++        last_sampled: torch.Tensor,
++        # [max_num_reqs]
++        next_prefill_tokens: torch.Tensor,
++        # [max_num_reqs]
++        temperature: torch.Tensor,
++        # [max_num_reqs]
++        seeds: torch.Tensor,
++        dp_sync_state: DPSyncState | None = None,
++        dummy_run: bool = False,
++        skip_attn_for_dummy_run: bool = False,
++        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
++        is_profile: bool = False,
++        num_speculative_tokens: int | None = None,
++    ) -> torch.Tensor:
++        num_reqs = input_batch.num_reqs
++        if dummy_run:
++            # A graph's dummy batch holds up to max_num_reqs requests. The scheduler
++            # never runs more than one draft pass can hold.
++            num_reqs = min(num_reqs, self.max_num_tokens // self.num_query_per_req)
++        if num_speculative_tokens == 0:
++            return self.draft_tokens[:num_reqs]
++
++        assert aux_hidden_states is not None and len(aux_hidden_states) == 1, (
++            "JumpSpec needs exactly one auxiliary hidden state from the target."
++        )
++        # Outside the graph: which row holds a request's last accepted token
++        # changes every step.
++        select_start_state(
++            aux_hidden_states[0],
++            input_batch.query_start_loc,
++            num_rejected[:num_reqs],
++            self.start_state,
++        )
++        num_tokens = num_reqs * self.num_query_per_req
++        if dummy_run and skip_attn_for_dummy_run:
++            # Memory profiling, before the KV cache exists.
++            self._generate_draft(num_reqs, num_tokens, None, None, None)
++            return self.draft_tokens[:num_reqs]
++
++        max_seq_len = int(input_batch.seq_lens_cpu_upper_bound[:num_reqs].max())
++        self.draft_max_seq_len = min(
++            max_seq_len + self.num_query_per_req, self.max_model_len
++        )
++        for gid in self._kv_group_ids:
++            block_size = self.block_tables.block_sizes[gid]
++            group = self.attn_groups[gid][0]
++            block_stride = block_size
++            if group.kernel_block_stride:
++                assert group.kernel_block_size is not None
++                block_stride = group.kernel_block_stride * group.kernel_block_size
++            prepare_dflash_inputs(
++                input_buffers=self.input_buffers,
++                query_slot_mapping=self.block_tables.slot_mappings[gid],
++                context_positions=self._unused_context[0],
++                context_slot_mapping=self._unused_context[1],
++                sample_indices=self._unused_samples[0],
++                sample_pos=self._unused_samples[1],
++                sample_idx_mapping=self._unused_samples[2],
++                temperature=self.temperature,
++                seeds=self.seeds,
++                input_batch=input_batch,
++                num_sampled=num_sampled,
++                num_rejected=num_rejected,
++                last_sampled=last_sampled,
++                next_prefill_tokens=next_prefill_tokens,
++                input_temperature=temperature,
++                input_seeds=seeds,
++                block_table=self.block_tables.input_block_tables[gid],
++                block_size=block_size,
++                block_stride=block_stride,
++                cp_rank=self.block_tables.cp_rank,
++                cp_size=self.dcp_size,
++                cp_interleave=self.block_tables.cp_interleave,
++                parallel_drafting_token_id=0,
++                num_query_per_req=self.num_query_per_req,
++                num_speculative_steps=self.num_speculative_steps,
++                max_num_reqs=self.max_num_reqs,
++                max_num_tokens=self.max_num_tokens,
++                max_model_len=self.max_model_len,
++                sample_from_anchor=True,
++                num_reqs_override=num_reqs,
++            )
++
++        batch_desc, _ = dispatch_cg_and_sync_dp(
++            self.cudagraph_manager,
++            num_reqs,
++            num_tokens,
++            uniform_token_count=self.num_query_per_req,
++            dp_size=self.dp_size,
++            dp_rank=self.dp_rank,
++            need_eager=is_profile,
++            parallel_config=self.vllm_config.parallel_config,
++        )
++        draft_metadata = self._build_draft_metadata(input_batch, num_reqs, batch_desc)
++        if batch_desc.cg_mode == CUDAGraphMode.FULL:
++            self.cudagraph_manager.run_fullgraph(batch_desc)
++        else:
++            self._generate_draft(
++                num_reqs,
++                num_tokens,
++                draft_metadata,
++                build_slot_mappings_by_layer(
++                    self.block_tables.slot_mappings[:, :num_tokens],
++                    self.kv_cache_config,
++                ),
++                None,
++                batch_desc.cg_mode,
++            )
++        return self.draft_tokens[:num_reqs]
++
++
++def _read_only(attn_metadata: dict[str, Any] | None) -> dict[str, Any] | None:
++    """`attn_metadata` for a pass that leaves the target's recurrent state as it is.
++    K/V needs nothing: the pass writes only positions past the last accepted token."""
++    if attn_metadata is None:
++        return None
++    # Layers of a group share one metadata object.
++    converted = {
++        id(m): read_only_spec_metadata(m)
++        for m in {id(m): m for m in attn_metadata.values()}.values()
++        if isinstance(m, GDNAttentionMetadata)
++    }
++    return {name: converted.get(id(m), m) for name, m in attn_metadata.items()}
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
+index f4c5a74..7962ce5 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -37,7 +37,10 @@ from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+ from vllm.v1.worker.gpu.dp_utils import DPSyncState
+ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+-from vllm.v1.worker.gpu.model_states.interface import ModelState
++from vllm.v1.worker.gpu.model_states.interface import (
++    ModelSpecificAttnMetadata,
++    ModelState,
++)
+ from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
+ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+@@ -416,7 +419,10 @@ class DraftModelSpeculator(BaseSpeculator):
+         target_input_buffers: InputBuffers,
+         target_attn_groups: list[list[AttentionGroup]],
+         kernel_block_sizes: list[int],
++        attn_layer_names: set[str] | None = None,
+     ) -> None:
++        """`attn_layer_names` are the layers the draft pass runs, given by
++        speculators that draft with target layers. Default: the draft's own."""
+         self.model_state = model_state
+         self.kv_cache_config = kv_cache_config
+         # The engine resolves this after the draft copied the target's config.
+@@ -429,7 +435,11 @@ class DraftModelSpeculator(BaseSpeculator):
+             kv_cache_config,
+             self.attn_vllm_config,
+             self.device,
+-            active_layer_names=self.draft_attn_layer_names,
++            active_layer_names=(
++                self.draft_attn_layer_names
++                if attn_layer_names is None
++                else attn_layer_names
++            ),
+             kernel_block_sizes=kernel_block_sizes,
+             no_attn_metadata_layer_names=(
+                 self.draft_attn_layer_names
+@@ -508,6 +518,7 @@ class DraftModelSpeculator(BaseSpeculator):
+         causal: bool | Mapping[int, bool] = True,
+         dcp_local_seq_lens: torch.Tensor | None = None,
+         slot_mappings: torch.Tensor | None = None,
++        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+     ) -> dict[str, Any] | None:
+         num_reqs_padded = batch_desc.num_reqs or num_reqs
+         # A FULL graph replays a captured shape whose padded requests each hold
+@@ -578,6 +589,7 @@ class DraftModelSpeculator(BaseSpeculator):
+             seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
+             positions=self.input_buffers.positions[:num_tokens],
+             is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
++            model_specific_attn_metadata=model_specific_attn_metadata,
+         )
+         return attn_metadata
+ 
+@@ -800,6 +812,7 @@ class DraftModelSpeculator(BaseSpeculator):
+         step: int,
+         causal: bool | Mapping[int, bool] = True,
+         dcp_local_seq_lens: torch.Tensor | None = None,
++        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+     ) -> dict[str, Any] | None:
+         query_start_loc_np = self.arange_np[: num_reqs + 1] * num_query_per_req
+         return self._build_attn_metadata(
+@@ -810,6 +823,7 @@ class DraftModelSpeculator(BaseSpeculator):
+             step=step,
+             causal=causal,
+             dcp_local_seq_lens=dcp_local_seq_lens,
++            model_specific_attn_metadata=model_specific_attn_metadata,
+         )
+ 
+     def _update_draft_decode_metadata(
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator_config.py b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
+index aa43148..5b7f106 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator_config.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
+@@ -65,6 +65,9 @@ class SpeculatorConfig:
+     # Runs the draft steps after the first as one-token decodes, with FULL graphs.
+     one_token_draft_decodes: ClassVar[bool] = False
+ 
++    # The draft model's weights can be updated in place by weight transfer.
++    supports_draft_weight_updates: ClassVar[bool] = True
++
+     supports_watermarking: ClassVar[bool] = False
+     # Prefill context parallelism.
+     supports_pcp: ClassVar[bool] = False
+@@ -403,6 +406,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
+     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
+     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
+     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
++    "jumpspec": _builtin("jumpspec.config", "JumpSpecSpeculatorConfig"),
+     "single_forward": _builtin(
+         "single_forward.config", "SingleForwardSpeculatorConfig"
+     ),
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index 4715c94..e85e554 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1489,6 +1489,8 @@ class Worker(WorkerBase):
+             engine is not None
+             and engine.supports_draft_weight_update
+             and self.get_resident_draft_model() is not None
++            and self.speculative_config is not None
++            and self.speculative_config.speculator_config.supports_draft_weight_updates
+         )
+ 
+     def _set_draft_weight_update_target(self) -> None:
+@@ -1506,6 +1508,13 @@ class Worker(WorkerBase):
+                 "Draft model weight update requested, but no draft model "
+                 "config is configured."
+             )
++        speculator_config = speculative_config.speculator_config
++        if not speculator_config.supports_draft_weight_updates:
++            raise RuntimeError(
++                "Draft model weight updates are not supported with speculative "
++                f"method {speculative_config.method!r}. Restart with the new draft "
++                "weights instead."
++            )
+ 
+         self.weight_transfer_engine.set_weight_update_target(
+             draft_model, speculative_config.draft_model_config

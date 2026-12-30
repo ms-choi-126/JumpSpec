@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://ms-choi-126.github.io/JumpSpec/"><b>Project page</b></a> ·
   <a href="#results">Results</a> ·
-  <a href="#serve-with-sglang">Serve</a> ·
+  <a href="#serve">Serve</a> ·
   <a href="TRAINING.md">Train</a>
 </p>
 
@@ -18,7 +18,7 @@ half of the target's layers draft a block of tokens in parallel, reading the pre
 verification already filled. There is no separate draft model to load, and the unmodified target verifies every token, so
 the output distribution stays the same.
 
-- **Fast on Qwen3.8-27B.** 4.7× the speed of autoregressive decoding, against 3.86× for DSpine, the fastest baseline (+22%).
+- **Fast on Qwen3.8-27B.** 4.31× the speed of autoregressive decoding, against 3.86× for DSpine, the fastest baseline (+12%).
 - **Fast across models.** 3.86–4.97× the speed of autoregressive decoding over 11 benchmarks, and the fastest method in
   all nine pairings of three smaller models and three GPUs with greedy decoding.
 - **More tokens per round.** 21% more than the fastest baseline on Qwen3-8B.
@@ -71,22 +71,28 @@ Qwen3.8-27B, sampling, larger batches and longer contexts are on the
 | Qwen3-8B | last 18 of 36 | – | Planned |
 | Llama-3.2-3B | last 14 of 28 | – | Planned |
 
-## Serve with SGLang
+## Serve
 
-The integration is a patch on SGLang commit `66c73aed`. One command installs the patched SGLang, serves the target with
-and without the adapter, and checks that the greedy output is the target's own:
+JumpSpec runs in SGLang and vLLM. Both need one NVIDIA GPU per replica and an unquantized bfloat16 target. The adapter
+sets the first draft layer and the block size. Both integrations draft in bfloat16 and are slower than the results
+above, which come from our research engine with quantized draft weights.
+
+### SGLang
+
+One command installs SGLang at commit `66c73aed` with our patch, serves the target with and without the adapter, and
+compares the greedy answers. Where they differ, the target rescores the answer and the check fails if a token is more
+than a rounding error below the best one. It needs git and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/ms-choi-126/JumpSpec.git
 cd JumpSpec
-bash sglang/check.sh --adapter ADAPTER_DIR --model Qwen/Qwen3.8-27B
+bash integrations/sglang/check.sh --adapter ADAPTER_DIR --model Qwen/Qwen3.8-27B
 ```
 
-It needs git, [uv](https://docs.astral.sh/uv/) and one NVIDIA GPU, and prints the speedup and the tokens per round. To
-start a server from the same installation:
+To start a server from the same installation:
 
 ```bash
-source sglang-jumpspec/.venv/bin/activate
+source sglang-jumpspec-install/.venv/bin/activate
 python -m sglang.launch_server \
   --model-path Qwen/Qwen3.8-27B \
   --speculative-algorithm JUMPSPEC \
@@ -96,9 +102,26 @@ python -m sglang.launch_server \
 On one 80 GB GPU, add `--mem-fraction-static 0.9 --max-mamba-cache-size 80` to serve Qwen3.8-27B with 16 concurrent
 requests. The default cache size allows only 2.
 
-The adapter sets the first draft layer and the block size. For now, the server needs one GPU per replica and an
-unquantized bfloat16 target. The integration drafts in bfloat16 and is slower than the results above, which come from
-our research engine with quantized draft weights.
+### vLLM
+
+The patch is for vLLM commit `bbf66cff`. Its prebuilt wheel needs a driver for CUDA 13. On CUDA 12,
+[build vLLM from source](https://docs.vllm.ai/en/latest/getting_started/installation/gpu.html).
+
+```bash
+C=bbf66cffbbe4eb24a4bcd1a30b22a45d0bd1cd5f
+git init vllm-jumpspec-install && cd vllm-jumpspec-install
+git fetch --depth 1 https://github.com/vllm-project/vllm $C && git checkout FETCH_HEAD
+git apply ../integrations/vllm/jumpspec.patch
+uv venv -p 3.12 && source .venv/bin/activate
+VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT=$C SETUPTOOLS_SCM_PRETEND_VERSION=0.36.0rc1 \
+  uv pip install -e . --torch-backend=auto
+
+vllm serve Qwen/Qwen3.8-27B \
+  --language-model-only --no-enable-prefix-caching \
+  --speculative-config '{"method": "jumpspec", "model": "ADAPTER_DIR"}'
+```
+
+Qwen3 targets do not need the two flags on the second line.
 
 ## Train your own
 
@@ -117,7 +140,8 @@ pytest              # CPU, with a small random model
 | `src/jumpspec/model/` | Target model, draft pass and refinement head |
 | `src/jumpspec/train/` | Corpus, loss, trainer and export |
 | `train.sh` | Training commands |
-| `sglang/` | SGLang integration and its check |
+| `integrations/sglang/` | SGLang integration and its check |
+| `integrations/vllm/` | vLLM integration |
 | `docs/` | Project page |
 | `tests/` | Tests of the training code |
 
