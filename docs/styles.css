@@ -68,17 +68,13 @@ button { font: inherit; color: inherit; }
 .hero .btn-line { border-color: var(--g400); background: var(--black); }
 .hero .btn-line:hover { border-color: var(--white); }
 .hero-actions { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1.5rem; }
-.stats-title { border-top: 1px solid var(--g600); padding-top: 1.4rem; font-size: 1.125rem; }
-.stats { margin-top: 1.3rem; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2.5rem; }
+.stats { margin-top: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2.5rem; border-top: 1px solid var(--g600); padding-top: 1.4rem; }
 .stat dt { font-size: .9375rem; color: var(--g400); }
 .num { font-family: var(--head); font-size: clamp(2.6rem, 5vw, 4.25rem); line-height: 1.05; letter-spacing: -.035em; margin-top: .3rem; font-variant-numeric: tabular-nums; }
 .num span { color: var(--g400); font-size: .6em; }
 #mainHead { color: var(--red); }
 .stats-cond { margin-top: 1.2rem; font-size: .875rem; color: var(--g400); }
 .note { margin-top: .5rem; font-size: .9375rem; color: var(--g200); line-height: 1.45; }
-.stat .note { font-size: 1.0625rem; }
-.stat .note strong { color: var(--red); font-weight: 600; font-size: 1.25rem; }
-.stat .note span { color: var(--g400); white-space: nowrap; }
 
 /* sections */
 .section-head h2, .cite h2 { font-size: clamp(2rem, 4.2vw, 3.5rem); line-height: 1.06; letter-spacing: -.02em; }
@@ -252,8 +248,6 @@ pre { margin: 0; padding: 1.1rem; font-family: var(--mono); font-size: .875rem; 
   .nav-links { display: none; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.4rem 1rem; }
   .stat .num { font-size: 2.3rem; }
-  .stat .note { font-size: .875rem; }
-  .stat .note strong { font-size: 1rem; }
   .stat dt { font-size: .8125rem; }
   .num { font-size: 1.45rem; letter-spacing: -.045em; white-space: nowrap; }
   .note { font-size: .8125rem; line-height: 1.35; }
