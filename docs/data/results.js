@@ -38,10 +38,10 @@ window.JS_RESULTS = {
   },
   // First screen: greedy mean speedup and the fastest baseline. 27B on GB300 (not final, see main), the others on B200.
   hero: {
-    "Qwen3.8-27B":  { ours: 4.7, short: true, name: "DSpine", base: 3.86 },
-    "Qwen3-8B":     { ours: 4.97, name: "DSpine", base: 4.40 },
-    "Qwen3-4B":     { ours: 4.48, name: "DSpine", base: 4.29 },
-    "Llama-3.2-3B": { ours: 4.22, name: "DSpine", base: 4.14 }
+    "Qwen3.8-27B":  { ours: 4.7, short: true, name: "DSpine", base: 3.86, tag: "SOTA, official release" },
+    "Qwen3-8B":     { ours: 4.97, methods: 14 },
+    "Qwen3-4B":     { ours: 4.48, methods: 14 },
+    "Llama-3.2-3B": { ours: 4.22, methods: 13 }
   },
   targets: {
     "Qwen3-8B": {

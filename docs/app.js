@@ -22,9 +22,12 @@
 
   $("mainHead").textContent = speedText(OURS);
   document.querySelectorAll("#heroStats .stat").forEach(function (el) {
-    var h = R.hero[el.dataset.target], gain = Math.round((h.ours / h.base - 1) * 100);
+    var h = R.hero[el.dataset.target], note = el.querySelector(".note");
     el.querySelector(".num").textContent = h.ours.toFixed(h.short ? 1 : 2) + "×";
-    el.querySelector(".note").textContent = gain + "% faster than " + h.name;
+    if (h.name) {
+      note.textContent = Math.round((h.ours / h.base - 1) * 100) + "% faster than " + h.name;
+      note.appendChild(document.createElement("small")).textContent = h.tag;
+    } else note.textContent = "Fastest of " + h.methods + " methods";
   });
 
   /* ---------------- Hero dots ---------------- */
