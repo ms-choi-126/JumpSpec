@@ -18,11 +18,10 @@ verification pass, drafting starts from the hidden state at the middle layer and
 low-rank adapter. There is no separate draft model to load, and the unmodified target verifies every token, so the
 output distribution stays the same.
 
-- **Fast on Qwen3.8-27B.** 4.7× the speed of autoregressive decoding, against 3.86× for DSpine, the fastest baseline.
+- **Fast on Qwen3.8-27B.** 4.7× the speed of autoregressive decoding, against 3.86× for DSpine, the fastest baseline (+22%).
 - **Fast across models.** 3.86–4.97× the speed of autoregressive decoding over 11 benchmarks, and the fastest method in
   all nine pairings of three smaller models and three GPUs.
-- **Long drafts from a small drafter.** 21% more tokens per round than the fastest baseline on Qwen3-8B, with 73% fewer
-  drafter parameters.
+- **More tokens per round.** 21% more than the fastest baseline on Qwen3-8B.
 - **Cheap to draft.** Starting from the middle takes 46% less forward time than drafting through all layers of Qwen3-4B.
 
 ## How it works

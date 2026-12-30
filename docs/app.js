@@ -19,7 +19,12 @@
   /* Preview state */
   $("previewBar").hidden = !(R.preview || P.placeholder);
 
-  $("mainNum").textContent = $("mainHead").textContent = speedText(OURS);
+  $("mainHead").textContent = speedText(OURS);
+  document.querySelectorAll("#heroStats .stat").forEach(function (el) {
+    var h = R.hero[el.dataset.target], gain = Math.round((h.ours / h.base - 1) * 100);
+    el.querySelector(".num").textContent = h.ours.toFixed(h.short ? 1 : 2) + "×";
+    el.querySelector(".note").innerHTML = "<strong>+" + gain + "%</strong> vs " + h.name + " <span>(" + h.base.toFixed(2) + "×)</span>";
+  });
 
   /* ---------------- Hero dots ---------------- */
   // Dot field in the style of the brand cover. Seeded, so it looks the same on every visit.

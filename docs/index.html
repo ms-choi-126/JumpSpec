@@ -60,24 +60,30 @@
     </div>
     </div>
     <div class="container">
-      <dl class="stats">
-        <div class="stat">
+      <p class="stats-title">Speedup over autoregressive decoding</p>
+      <dl class="stats" id="heroStats">
+        <div class="stat" data-target="Qwen3.8-27B">
           <dt>Qwen3.8-27B</dt>
-          <dd class="num" id="mainNum">4.7×</dd>
-          <dd class="note">the speed of autoregressive decoding</dd>
+          <dd class="num"></dd>
+          <dd class="note"></dd>
         </div>
-        <div class="stat">
-          <dt>Fastest in</dt>
-          <dd class="num">9 <span>of</span> 9</dd>
-          <dd class="note">pairings of three smaller models and three GPUs</dd>
+        <div class="stat" data-target="Qwen3-8B">
+          <dt>Qwen3-8B</dt>
+          <dd class="num"></dd>
+          <dd class="note"></dd>
         </div>
-        <div class="stat">
-          <dt>Drafter size</dt>
-          <dd class="num">−73%</dd>
-          <dd class="note">parameters against the fastest baseline, Qwen3-8B</dd>
+        <div class="stat" data-target="Qwen3-4B">
+          <dt>Qwen3-4B</dt>
+          <dd class="num"></dd>
+          <dd class="note"></dd>
+        </div>
+        <div class="stat" data-target="Llama-3.2-3B">
+          <dt>Llama-3.2-3B</dt>
+          <dd class="num"></dd>
+          <dd class="note"></dd>
         </div>
       </dl>
-      <p class="stats-cond">Greedy decoding, batch size 1.</p>
+      <p class="stats-cond">DSpine is the fastest baseline on all four models. Greedy decoding, batch size 1. Qwen3.8-27B on GB300, the others on B200.</p>
     </div>
   </section>
 
