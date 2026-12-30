@@ -60,7 +60,7 @@ button { font: inherit; color: inherit; }
 .hero .btn-solid { background: var(--white); color: var(--black); }
 .hero .btn-solid:hover { background: var(--g200); }
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
-.stat { border: 1px solid var(--g800); border-radius: var(--radius); padding: 1rem 1.2rem; background: #0b0b0b; }
+.stat { text-align: center; border: 1px solid var(--g800); border-radius: var(--radius); padding: 1rem 1.2rem; background: #0b0b0b; }
 .stat dt { font-size: .9375rem; color: var(--g200); }
 .num { font-family: var(--head); font-size: clamp(2.4rem, 4.4vw, 3.3rem); line-height: 1.05; letter-spacing: -.035em; margin-top: .25rem; font-variant-numeric: tabular-nums; }
 .stat:first-child { border-color: var(--red); }
