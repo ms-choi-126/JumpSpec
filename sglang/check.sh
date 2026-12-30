@@ -10,11 +10,13 @@ BASE=66c73aedf5a377331a89a5c903868017a74d2094
 DIR=${SGLANG_DIR:-$PWD/sglang-jumpspec}
 if [[ ! -f "$DIR/.installed" ]]; then
   mkdir -p "$DIR"
-  if [[ ! -d "$DIR/.git" ]]; then
+  if [[ ! -f "$DIR/.patched" ]]; then
     git init -q "$DIR"
     git -C "$DIR" fetch -q --depth 1 https://github.com/sgl-project/sglang "$BASE"
-    git -C "$DIR" checkout -q FETCH_HEAD
+    git -C "$DIR" checkout -q -f FETCH_HEAD
+    git -C "$DIR" clean -qfd python test docs      # an interrupted run may have left part of the patch
     git -C "$DIR" apply "$HERE/jumpspec.patch"
+    touch "$DIR/.patched"
   fi
   uv venv -q -p 3.12 --allow-existing "$DIR/.venv"
   SGLANG_BUILD_RUST_EXTS=none uv pip install -p "$DIR/.venv/bin/python" -e "$DIR/python"

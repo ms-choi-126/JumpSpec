@@ -18,7 +18,7 @@ index 8aa66d71..1041d5bb 100644
          <tr>
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-clover-accept-rule`</td>
 diff --git a/docs/docs/advanced_features/speculative_decoding.mdx b/docs/docs/advanced_features/speculative_decoding.mdx
-index cbedb966..78ae011d 100644
+index cbedb966..eab4e798 100644
 --- a/docs/docs/advanced_features/speculative_decoding.mdx
 +++ b/docs/docs/advanced_features/speculative_decoding.mdx
 @@ -17,6 +17,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
@@ -51,13 +51,13 @@ index cbedb966..78ae011d 100644
  <tr>
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>DFLASH</td>
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash draft model (linear block verification)</td>
-@@ -590,6 +599,32 @@ print(response.choices[0].message.content)
+@@ -590,6 +599,34 @@ print(response.choices[0].message.content)
  
  ---
  
 +## JumpSpec decoding
 +
-+JumpSpec drafts with the target model's own final layers. Verification already computes the hidden state that enters those layers for every token. JumpSpec starts a block of draft tokens from the state of the last accept token, runs only the final layers with a trained LoRA adapter, and proposes the whole block in one pass. A small head then rescores the top candidates so that neighboring draft tokens fit together. Verification uses the unmodified target model.
++JumpSpec drafts with the target model's own final layers. Verification already computes the hidden state that enters those layers for every token. JumpSpec starts a block of draft tokens from the state of the last accepted token, runs only the final layers with a trained LoRA adapter, and proposes the whole block in one pass. A small head then rescores the top candidates so that neighboring draft tokens fit together. Verification uses the unmodified target model.
 +
 +The adapter fixes the first draft layer and the block size, so the only required option is its path:
 +
@@ -72,6 +72,8 @@ index cbedb966..78ae011d 100644
 +
 +The server drafts the full trained block by default. Set a smaller `--speculative-num-steps` to draft fewer tokens per round, which can help at large batch sizes.
 +
++On a hybrid target such as Qwen3.8-27B, each running request holds up to 5 slots of the Mamba state cache, and the automatic cache size can limit concurrency. If the startup log reports `max_running_requests` capped by the Mamba state cache, set `--max-mamba-cache-size` to 5 times the concurrency you need. On one 80 GB GPU, `--mem-fraction-static 0.9 --max-mamba-cache-size 80` serves 16 concurrent requests.
++
 +### Key requirements and limitations
 +
 +- Use an adapter trained for the exact target checkpoint. The server refuses an adapter whose stored token codes do not match the target's LM head. Supported architectures are `Qwen3ForCausalLM` and `Qwen3_5ForConditionalGeneration`, unquantized in bfloat16.
@@ -84,7 +86,7 @@ index cbedb966..78ae011d 100644
  ## DFlash Decoding
  
  SGLang also supports **DFLASH** speculative decoding using a dedicated draft model checkpoint. Compared with EAGLE-style tree verification, DFLASH verifies a linear draft block and is configured around a block size / draft window. This path is useful when the target model has a matching DFlash draft checkpoint, such as `meta-llama/Llama-3.1-8B-Instruct` with `z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat`.
-@@ -1267,7 +1302,7 @@ Below is a comprehensive list of all speculative decoding parameters available i
+@@ -1267,7 +1304,7 @@ Below is a comprehensive list of all speculative decoding parameters available i
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-algorithm"}</code></td>
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
@@ -93,7 +95,7 @@ index cbedb966..78ae011d 100644
      </tr>
      <tr>
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-draft-model-path"}</code></td>
-@@ -1281,6 +1316,12 @@ Below is a comprehensive list of all speculative decoding parameters available i
+@@ -1281,6 +1318,12 @@ Below is a comprehensive list of all speculative decoding parameters available i
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>UNO-only path or Hugging Face repository for the draft LoRA checkpoint</td>
      </tr>
@@ -1477,10 +1479,10 @@ index 0e98bb3b..f25f3f5d 100644
  
 diff --git a/test/registered/spec/jumpspec/test_jumpspec.py b/test/registered/spec/jumpspec/test_jumpspec.py
 new file mode 100644
-index 00000000..62372741
+index 00000000..ad8bf10c
 --- /dev/null
 +++ b/test/registered/spec/jumpspec/test_jumpspec.py
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,136 @@
 +"""End-to-end JumpSpec decoding with draft and verify CUDA graphs.
 +
 +Greedy output must match autoregressive decoding, and a sampled batch must keep its
@@ -1507,9 +1509,12 @@ index 00000000..62372741
 +    runner_config="1-gpu-large",
 +)
 +
-+MODEL = os.environ.get("SGLANG_TEST_JUMPSPEC_MODEL", "Qwen/Qwen3.8-27B")
-+# TODO(ms-choi-126): the public repo ID.
-+ADAPTER = os.environ.get("SGLANG_TEST_JUMPSPEC_ADAPTER_PATH", "")
++# A dense target and a hybrid one, whose recurrent state must survive the draft pass.
++# TODO(ms-choi-126): the public adapter repo IDs.
++ADAPTERS = {
++    "Qwen/Qwen3-4B": os.environ.get("SGLANG_TEST_JUMPSPEC_QWEN3_4B", ""),
++    "Qwen/Qwen3.8-27B": os.environ.get("SGLANG_TEST_JUMPSPEC_QWEN3_8_27B", ""),
++}
 +MAX_NEW_TOKENS = 128
 +# Verify and plain decode use different kernel shapes, so near-ties can flip late
 +# in a greedy sequence.
@@ -1527,9 +1532,9 @@ index 00000000..62372741
 +class TestJumpSpec(CustomTestCase):
 +    base_url = DEFAULT_URL_FOR_TEST
 +
-+    def _launch(self, *extra_args: str):
++    def _launch(self, model: str, *extra_args: str):
 +        return popen_launch_server(
-+            MODEL,
++            model,
 +            self.base_url,
 +            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 3,
 +            other_args=[
@@ -1566,12 +1571,15 @@ index 00000000..62372741
 +            for prompt in PROMPTS
 +        ]
 +
-+    def _check_jumpspec(self, *, expected: list[list[int]], extra_args: tuple) -> None:
++    def _check_jumpspec(
++        self, *, model: str, expected: list[list[int]], extra_args: tuple
++    ) -> None:
 +        process = self._launch(
++            model,
 +            "--speculative-algorithm",
 +            "JUMPSPEC",
 +            "--jumpspec-adapter-path",
-+            ADAPTER,
++            ADAPTERS[model],
 +            *extra_args,
 +        )
 +        try:
@@ -1586,11 +1594,11 @@ index 00000000..62372741
 +        num_verifies = sum(r["meta_info"]["spec_verify_ct"] for r in results)
 +        self.assertEqual(num_tokens, MAX_NEW_TOKENS * len(PROMPTS))
 +        accept_length = num_tokens / num_verifies
-+        print(f"JumpSpec {extra_args} {accept_length=:.2f}")
++        print(f"JumpSpec {model} {extra_args} {accept_length=:.2f}")
 +        self.assertGreater(accept_length, MIN_ACCEPT_LENGTH)
 +
-+    def test_greedy_parity_and_accept_length(self):
-+        process = self._launch()
++    def _check_target(self, model: str) -> None:
++        process = self._launch(model)
 +        try:
 +            expected = self._greedy_tokens()
 +        finally:
@@ -1598,7 +1606,15 @@ index 00000000..62372741
 +
 +        for extra_args in ((), ("--attention-backend", "triton")):
 +            with self.subTest(extra_args=extra_args):
-+                self._check_jumpspec(expected=expected, extra_args=extra_args)
++                self._check_jumpspec(
++                    model=model, expected=expected, extra_args=extra_args
++                )
++
++    def test_dense_target(self):
++        self._check_target("Qwen/Qwen3-4B")
++
++    def test_hybrid_target(self):
++        self._check_target("Qwen/Qwen3.8-27B")
 +
 +
 +if __name__ == "__main__":

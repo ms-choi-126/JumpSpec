@@ -93,6 +93,9 @@ python -m sglang.launch_server \
   --jumpspec-adapter-path ADAPTER_DIR
 ```
 
+On one 80 GB GPU, add `--mem-fraction-static 0.9 --max-mamba-cache-size 80` to serve Qwen3.8-27B with 16 concurrent
+requests. The default cache size allows only 2.
+
 The adapter sets the first draft layer and the block size. For now, the server needs one GPU per replica and an
 unquantized bfloat16 target. The integration drafts in bfloat16 and is slower than the results above, which come from
 our research engine with quantized draft weights.
