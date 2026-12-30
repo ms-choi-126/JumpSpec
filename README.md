@@ -1,0 +1,140 @@
+<p align="center">
+  <a href="https://ms-choi-126.github.io/JumpSpec/"><img src="docs/assets/readme-hero.png" alt="JumpSpec: verify with all layers, draft from the middle" width="100%"></a>
+</p>
+
+<p align="center">
+  <a href="https://ms-choi-126.github.io/JumpSpec/"><b>Project page</b></a> ·
+  <a href="#results">Results</a> ·
+  <a href="#serve-with-sglang">Serve</a> ·
+  <a href="TRAINING.md">Train</a>
+</p>
+
+> **Preview, all rights reserved.** This repository is public for review before the release, and numbers are not
+> final. No license is granted yet: please do not copy, use or redistribute the code, text, figures or results without
+> written permission. See [LICENSE](LICENSE).
+
+JumpSpec is a speculative decoding method that turns the frozen target model into its own drafter. After each
+verification pass, drafting starts from the hidden state at the middle layer and runs only the remaining layers with a
+low-rank adapter. There is no separate draft model to load, and the unmodified target verifies every token, so the
+output distribution stays the same.
+
+- **Fast on Qwen3.8-27B.** 4.7× the speed of autoregressive decoding, against 3.86× for DSpine, the fastest baseline.
+- **Fast across models.** 3.86–4.97× the speed of autoregressive decoding over 11 benchmarks, and the fastest method in
+  all nine pairings of three smaller models and three GPUs.
+- **Long drafts from a small drafter.** 21% more tokens per round than the fastest baseline on Qwen3-8B, with 73% fewer
+  drafter parameters.
+- **Cheap to draft.** Starting from the middle takes 46% less forward time than drafting through all layers of Qwen3-4B.
+
+## How it works
+
+1. **Verify.** The target scores the drafted tokens through all of its layers.
+2. **Accept.** It keeps the drafts it agrees with and adds one token of its own, the bonus token.
+3. **Start from the middle.** The next block starts from the middle-layer state of the last accepted token, plus the
+   bonus token.
+4. **Draft.** The remaining layers run once with the adapter and draft the whole block in parallel. A small head then
+   rescores the top candidates so that neighboring tokens fit together.
+
+Each draft layer reads the prefix from the target's own key–value cache.
+
+## Results
+
+Mean speedup over autoregressive decoding in the same engine. Greedy decoding, batch size 1, 11 benchmarks.
+
+| JumpSpec | H100 | H200 | B200 |
+|---|---:|---:|---:|
+| Qwen3-8B | 4.67× | 4.50× | 4.97× |
+| Qwen3-4B | 4.12× | 4.09× | 4.48× |
+| Llama-3.2-3B | 4.05× | 3.86× | 4.22× |
+
+Against each baseline on Qwen3-8B and one H200. All trained drafters use the same corpus and one epoch.
+
+| Method | Math | Code | Chat | Knowledge | Mean | Tokens per round |
+|---|---:|---:|---:|---:|---:|---:|
+| **JumpSpec** | **5.75×** | **4.83×** | **2.98×** | **4.44×** | **4.50×** | **6.98** |
+| DSpine | 5.29× | 4.46× | 2.61× | 4.00× | 4.10× | 5.75 |
+| DFlash 2 | 5.23× | 4.41× | 2.61× | 3.97× | 4.06× | 5.74 |
+| DFlash | 4.74× | 4.04× | 2.48× | 3.65× | 3.74× | 4.85 |
+| Domino | 4.66× | 3.99× | 2.36× | 3.54× | 3.65× | 5.44 |
+| DSpark | 4.06× | 3.67× | 2.45× | 3.39× | 3.39× | 4.55 |
+| FlexDraft | 3.98× | 3.30× | 2.18× | 3.07× | 3.14× | 4.33 |
+| SoloSpec | 3.34× | 3.00× | 2.22× | 2.85× | 2.85× | 6.71 |
+| EAGLE-3 | 3.25× | 2.80× | 1.94× | 2.63× | 2.66× | 5.27 |
+
+Sampling, larger batches and longer contexts are on the [project page](https://ms-choi-126.github.io/JumpSpec/#results).
+Measured results of the released Qwen3.8-27B drafter will be added here.
+
+## Drafters
+
+| Target | Draft layers | Training | Weights |
+|---|---|---|---|
+| Qwen3.8-27B | last 32 of 64 | 3 epochs | With the release |
+| Qwen3-4B | last 18 of 36 | 3 epochs | With the release |
+| Qwen3-8B | last 18 of 36 | – | Planned |
+| Llama-3.2-3B | last 14 of 28 | – | Planned |
+
+## Serve with SGLang
+
+The integration is a patch on SGLang commit `66c73aed`. It runs in bfloat16 and has passed
+CPU checks. It has not been tested on a GPU yet, and the results above come from our research engine.
+
+```bash
+git clone https://github.com/ms-choi-126/JumpSpec.git
+git clone https://github.com/sgl-project/sglang.git
+cd sglang
+git checkout 66c73aed
+git apply ../JumpSpec/sglang/jumpspec.patch
+```
+
+Install SGLang from this checkout, then start the server:
+
+```bash
+python -m sglang.launch_server \
+  --model-path Qwen/Qwen3.8-27B \
+  --speculative-algorithm JUMPSPEC \
+  --jumpspec-adapter-path ADAPTER_DIR
+```
+
+The adapter sets the first draft layer and the block size. For now, the server needs one GPU per replica and an
+unquantized bfloat16 target.
+
+## Train your own
+
+[TRAINING.md](TRAINING.md) covers the corpus, the three-epoch recipe for Qwen3.8-27B and the export to an adapter that
+SGLang reads.
+
+```bash
+pip install -e ".[test]"
+pytest              # CPU, with a small random model
+```
+
+## Repository
+
+| Path | Content |
+|---|---|
+| `src/jumpspec/model/` | Target model, draft pass and refinement head |
+| `src/jumpspec/train/` | Corpus, loss, trainer and export |
+| `train.sh` | Training commands |
+| `sglang/jumpspec.patch` | SGLang integration |
+| `docs/` | Project page |
+| `tests/` | Tests of the training code |
+
+Still to come: the evaluation code and the training code for Qwen3-4B.
+
+## Citation
+
+The paper and its BibTeX entry will be added with the arXiv release.
+
+## License
+
+Copyright © 2026 The JumpSpec authors. All rights reserved. The commands above describe the coming release and do not
+grant permission to use the code. An open license will be announced with the release. Third-party code keeps its own
+license, see [LICENSE](LICENSE).
+
+## Acknowledgements
+
+The refinement head is adapted from DSpine's training code in
+[SpecForge](https://github.com/sgl-project/SpecForge). The Gated DeltaNet kernels come from
+[flash-linear-attention](https://github.com/fla-org/flash-linear-attention) through
+[SGLang](https://github.com/sgl-project/sglang), see [the third-party notices](THIRD_PARTY_NOTICES.md).
+
+JumpSpec is a research project by [FuriosaAI](https://furiosa.ai).

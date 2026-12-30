@@ -1,0 +1,503 @@
+/* JumpSpec project page: demo replay, method diagram, result charts. Numbers live in data/results.js. */
+(function () {
+  "use strict";
+  var R = window.JS_RESULTS, P = window.JS_PROMPTS;
+  var OURS = "JumpSpec", MAIN = R.main, AR = MAIN.arTokS;
+  function speedText(id) { return MAIN.T0[id][4].toFixed(id === OURS && MAIN.short ? 1 : 2) + "×"; }
+  var RED = "#e21500", G200 = "#d4d4d4", G400 = "#8d8d8d", G600 = "#5a5a5a", G800 = "#2d2d2d";
+  var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var $ = function (id) { return document.getElementById(id); };
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function fmt(x, d) { return x.toFixed(d); }
+  function each(list, f) { Array.prototype.forEach.call(list, f); }
+
+  /* Preview state */
+  $("previewBar").hidden = !(R.preview || P.placeholder);
+
+  $("mainNum").textContent = $("mainHead").textContent = speedText(OURS);
+
+  /* ---------------- Hero dots ---------------- */
+  // Dot field in the style of the brand cover. Seeded, so it looks the same on every visit.
+  (function dots() {
+    var cv = $("dots"), g = cv.getContext("2d");
+    function draw() {
+      var w = cv.clientWidth, h = cv.clientHeight, dpr = Math.min(2, window.devicePixelRatio || 1), seed = 7;
+      if (!w || !h) return;
+      cv.width = w * dpr; cv.height = h * dpr; g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, w, h); g.fillStyle = RED;
+      function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
+      var narrow = w < 900, N = Math.round(w * h / (narrow ? 14 : 11)), size = narrow ? 1.3 : 1.6;
+      // Ridge: height of the fold at horizontal position x, both in 0..1.
+      function ridge(x) { return 1.04 - .68 * Math.pow(Math.max(0, (x - .58) / .44), 1.9); }
+      for (var i = 0; i < N; i++) {
+        var x = rnd(), y = rnd(), p, d = y - ridge(x);
+        var fold = .5 + .5 * Math.sin(x * 34 + y * 9 + 2 * Math.sin(y * 7));
+        if (d > 0) p = .3 + .35 * Math.exp(-d * 6);
+        else p = .34 * Math.exp(d * 7.5) * (.35 + .9 * fold) * Math.min(1, Math.max(0, (x - .3) / .4));
+        p += .3 * Math.exp(-(1 - y) * 16) * (.12 + x * .8);                        // floor
+        var bx = (x - .87) / .12, by = y / .2;
+        p += .5 * Math.exp(-(bx * bx + by * by) * 1.5) * (.5 + .7 * fold);          // upper cluster
+        if (narrow) p *= Math.max(0, Math.min(1, (y - .8) / .12), Math.min(.8, (.13 - y) / .08)); // keep the text clear
+        else if (y > .3 && y < .76 && x < .74) p *= Math.max(0, (x - .64) / .1);
+        if (rnd() < p) g.fillRect(x * w, y * h, size, size);
+      }
+      if (!narrow) for (i = 0; i < 1500; i++) {                                     // bright ridge line
+        var t = .6 + .42 * rnd();
+        g.fillRect(t * w + (rnd() - .5) * 3, ridge(t) * h + (rnd() + rnd() - 1) * 5, size, size);
+      }
+    }
+    var timer; draw();
+    window.addEventListener("resize", function () { clearTimeout(timer); timer = setTimeout(draw, 150); });
+  })();
+
+  /* ---------------- Demo ---------------- */
+  // Ours and the two fastest baselines. Results lists the others.
+  var LANES = [
+    { id: OURS, color: RED, soft: ["rgba(226,21,0,.42)", "rgba(226,21,0,.72)"], ours: true },
+    { id: "DSpine", color: G200, soft: ["rgba(212,212,212,.16)", "rgba(212,212,212,.32)"] },
+    { id: "DSpark", color: G200, soft: ["rgba(212,212,212,.16)", "rgba(212,212,212,.32)"] }
+  ];
+  var prompts = P.prompts;
+  var lanesEl = $("lanes"), raceEl = $("race"), tabsEl = $("promptTabs"), nextInfo = $("nextInfo");
+  var pauseBtn = $("pauseBtn"), sumEl = $("raceSum");
+  var rate = 0.04, paused = false, advanceTimer = null, countdownTimer = null, current = 0;
+
+  if (P.placeholder) {
+    $("demoNote").appendChild(el("strong", null, "Simulation. "));
+    $("demoNote").appendChild(document.createTextNode("Sample text at average speeds on " + MAIN.target + "."));
+  } else $("demoNote").hidden = true;
+
+  // Split text into token-like pieces (leading whitespace attaches to the next piece).
+  function pieces(text) {
+    return text.match(/\s*(?:[A-Za-z]+|\d|[^\sA-Za-z\d])|\s+$/g) || [];
+  }
+
+  // Display form of the raw output: markdown and LaTeX markup become plain text
+  // (bold kept as bold). Token counts and timing still come from the raw text.
+  function texPlain(x, keepCurrency) {
+    var prev;
+    if (keepCurrency) x = x.replace(/\$(?=\d)/g, "\u0001");
+    x = x.replace(/\\\$/g, "\u0001").replace(/\\%/g, "%");
+    do {
+      prev = x;
+      x = x.replace(/\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}/g, function (_, a, b) {
+        var wrap = function (t) { return /^[\w.]+$/.test(t) ? t : "(" + t + ")"; };
+        return wrap(a) + "/" + wrap(b);
+      });
+      x = x.replace(/\\(?:text|mathrm|textbf|mathbf|operatorname)\{([^{}]*)\}/g, "$1");
+      x = x.replace(/\\boxed\{([^{}]+)\}/g, "\u0002$1\u0003");
+    } while (x !== prev);
+    x = x.replace(/\\times/g, "×").replace(/\\cdot/g, "·").replace(/\\div/g, "÷")
+         .replace(/\\le(q)?\b/g, "≤").replace(/\\ge(q)?\b/g, "≥").replace(/\\neq\b/g, "≠")
+         .replace(/\\(left|right)\b/g, "").replace(/\\[,;!]/g, "").replace(/\\\\/g, "")
+         .replace(/\\quad\b/g, " ");
+    x = x.replace(/[ \t]*\$\$[ \t]*/g, "").replace(/\n{3,}/g, "\n\n").replace(/\$/g, "");
+    return x.replace(/\u0001/g, "$");
+  }
+  function displaySegments(raw, code) {
+    var x = raw.replace(/^```[\w-]*[ \t]*\n?/gm, "");
+    if (code) return pieces(x).map(function (t) { return { t: t, b: false }; });
+    x = texPlain(x).replace(/\u0002/g, "**").replace(/\u0003/g, "**");
+    x = x.replace(/(^|[^*])\*(?!\*)([^*\n]+?)\*(?!\*)/g, "$1$2"); // single-star italics
+    var segs = [], re = /\*\*([\s\S]*?)\*\*/g, last = 0, m;
+    while ((m = re.exec(x))) {
+      if (m.index > last) segs.push({ t: x.slice(last, m.index), b: false });
+      segs.push({ t: m[1], b: true });
+      last = re.lastIndex;
+    }
+    if (last < x.length) segs.push({ t: x.slice(last), b: false });
+    var out = [];
+    segs.forEach(function (g) { pieces(g.t).forEach(function (t) { out.push({ t: t, b: g.b }); }); });
+    return out;
+  }
+
+  function sec(t) { return fmt(t, 2) + " s"; }
+  var state = null, laneUI = {}, raceUI = {};
+
+  function buildLanes() {
+    LANES.forEach(function (L) {
+      var lane = el("article", "lane" + (L.ours ? " is-ours" : ""));
+      var head = el("div", "lane-head"), name = el("div", "lane-name", L.id), speed = el("span", "speed");
+      name.appendChild(speed); head.appendChild(name);
+      var meters = el("div", "meters"), m = {};
+      [["tau", "Tokens per round"], ["rounds", "Rounds"], ["ms", "Time"]].forEach(function (p) {
+        var box = el("div", "meter"), v = el("div", "v", "0");
+        box.appendChild(el("div", "k", p[1])); box.appendChild(v); m[p[0]] = v; meters.appendChild(box);
+      });
+      head.appendChild(meters); lane.appendChild(head);
+      var body = el("div", "lane-body"), text = el("span"), caret = el("span", "caret");
+      caret.style.background = L.color;
+      body.appendChild(text); body.appendChild(caret); lane.appendChild(body); lanesEl.appendChild(lane);
+      var pick = el("button", "seg-btn", L.id); pick.type = "button";
+      pick.addEventListener("click", function () { pickLane(L.id); }); $("laneTabs").appendChild(pick);
+      laneUI[L.id] = { lane: lane, pick: pick, body: body, text: text, caret: caret, m: m, speed: speed };
+    });
+    LANES.map(function (L) { return L.id; }).concat(["AR"]).forEach(function (id) {
+      var row = el("div", "race-row" + (id === OURS ? " is-ours" : ""));
+      row.appendChild(el("span", "race-name", id === "AR" ? "No drafter" : id));
+      var track = el("div", "race-track"), fill = el("div", "race-fill"), time = el("span", "race-time", "");
+      fill.style.background = id === OURS ? RED : id === "AR" ? G600 : G400;
+      track.appendChild(fill); row.appendChild(track); row.appendChild(time); raceEl.appendChild(row);
+      raceUI[id] = { fill: fill, time: time };
+    });
+  }
+
+  // Narrow screens show one answer at a time.
+  function pickLane(id) {
+    LANES.forEach(function (L) {
+      var u = laneUI[L.id], on = L.id === id;
+      u.lane.classList.toggle("is-picked", on); u.pick.classList.toggle("is-on", on); u.pick.setAttribute("aria-pressed", on);
+      u.body.scrollTop = u.body.scrollHeight;
+    });
+  }
+  // Answers scroll by hand once the replay stops.
+  function freeScroll(on) {
+    LANES.forEach(function (L) {
+      var b = laneUI[L.id].body;
+      b.classList.toggle("is-free", on);
+      if (on) { b.tabIndex = 0; b.setAttribute("role", "region"); b.setAttribute("aria-label", L.id + " answer"); }
+      else { b.removeAttribute("tabindex"); b.removeAttribute("role"); b.removeAttribute("aria-label"); }
+    });
+  }
+
+  function buildTabs() {
+    prompts.forEach(function (p, i) {
+      var t = el("button", "tab", p.label);
+      t.type = "button"; t.setAttribute("role", "tab");
+      t.addEventListener("click", function () { current = i; start(); });
+      tabsEl.appendChild(t);
+    });
+  }
+
+  function select(i) {
+    var p = prompts[i], toks = pieces(p.output);
+    current = i;
+    each(tabsEl.children, function (t, j) { t.classList.toggle("is-on", j === i); t.setAttribute("aria-selected", j === i ? "true" : "false"); });
+    $("promptText").textContent = texPlain(p.prompt, true).replace(/[\u0002\u0003]/g, "");
+    var lanes = LANES.map(function (L) {
+      var row = MAIN.T0[L.id], tau = row[5], roundS = tau / (row[4] * AR); // mean round time
+      return { L: L, tau: tau, roundS: roundS, committed: 0, rounds: 0, acc: 0, nextT: roundS, doneT: null };
+    });
+    state = { p: p, toks: toks, disp: displaySegments(p.output, p.category === "Code"), lanes: lanes, t: 0, arDoneT: toks.length / AR, running: false, last: null };
+    lanes.forEach(function (ln) {
+      var u = laneUI[ln.L.id];
+      u.text.textContent = ""; u.body.scrollTop = 0; u.caret.style.display = "";
+      u.m.rounds.textContent = "0"; u.m.tau.textContent = "0"; u.m.ms.textContent = "0.00 s";
+      u.speed.textContent = speedText(ln.L.id);
+    });
+    freeScroll(false);
+    Object.keys(raceUI).forEach(function (k) { raceUI[k].fill.style.width = "0%"; raceUI[k].time.textContent = ""; });
+  }
+
+  function commit(ln, upto) {
+    var s = state, u = laneUI[ln.L.id], N = s.toks.length, M = s.disp.length;
+    var a = Math.round(ln.committed * M / N), b = upto >= N ? M : Math.round(upto * M / N);
+    var span = el("span", "blk");
+    s.disp.slice(a, b).forEach(function (d) { span.appendChild(d.b ? el("strong", null, d.t) : document.createTextNode(d.t)); });
+    span.style.background = ln.L.soft[ln.rounds % 2];
+    u.text.appendChild(span);
+    ln.committed = upto; ln.rounds += 1;
+    u.body.scrollTop = u.body.scrollHeight;
+  }
+
+  function step(now) {
+    var s = state;
+    if (!s || !s.running) return;
+    if (s.last == null) s.last = now;
+    var dt = Math.min(0.1, (now - s.last) / 1000);
+    s.last = now;
+    var lanesDone = s.lanes.every(function (x) { return x.doneT != null; });
+    // After the text lanes finish, the remaining bars run faster so the race closes in a few seconds.
+    s.t += reduceMotion ? 1e9 : dt * (lanesDone ? Math.max(rate, (s.arDoneT - s.lanesDoneT) / 3.5) : rate);
+    if (lanesDone && rate < 1 && !reduceMotion) nextInfo.textContent = "Last bar sped up";
+    var total = s.toks.length;
+    s.lanes.forEach(function (ln) {
+      while (ln.doneT == null && ln.nextT <= s.t) {
+        ln.acc += ln.tau;
+        commit(ln, Math.min(total, Math.max(ln.committed + 1, Math.floor(ln.acc))));
+        if (ln.committed >= total) { ln.doneT = ln.nextT; s.lanesDoneT = Math.max(s.lanesDoneT || 0, ln.doneT); break; }
+        ln.nextT += ln.roundS;
+      }
+      var u = laneUI[ln.L.id], r = raceUI[ln.L.id];
+      u.m.rounds.textContent = String(ln.rounds);
+      u.m.tau.textContent = ln.rounds ? fmt(ln.committed / ln.rounds, 1) : "0";
+      u.m.ms.textContent = sec(ln.doneT != null ? ln.doneT : s.t);
+      r.fill.style.width = (100 * ln.committed / total) + "%";
+      if (ln.doneT != null) { r.time.textContent = sec(ln.doneT); u.caret.style.display = "none"; }
+    });
+    raceUI.AR.fill.style.width = (100 * Math.min(1, s.t / s.arDoneT)) + "%";
+    if (s.t >= s.arDoneT) raceUI.AR.time.textContent = sec(s.arDoneT);
+    if (s.t >= s.arDoneT && s.lanes.every(function (x) { return x.doneT != null; })) { s.running = false; finish(); return; }
+    requestAnimationFrame(step);
+  }
+
+  function clearAdvance() { clearTimeout(advanceTimer); clearInterval(countdownTimer); nextInfo.textContent = ""; }
+
+  function finish() {
+    var s = state, ours = s.lanes[0];
+    clearAdvance();
+    var best = s.lanes.slice(1).reduce(function (m, x) { return x.doneT < m.doneT ? x : m; });
+    freeScroll(true);
+    sumEl.textContent = fmt(s.arDoneT / ours.doneT, 1) + "× faster than no drafter, " + fmt(best.doneT / ours.doneT, 1) + "× faster than " + best.L.id + ".";
+    if (paused || reduceMotion) return;
+    var n = 8;
+    nextInfo.textContent = "Next prompt in " + n + " s";
+    countdownTimer = setInterval(function () { n -= 1; if (n > 0) nextInfo.textContent = "Next prompt in " + n + " s"; }, 1000);
+    advanceTimer = setTimeout(function () { current = (current + 1) % prompts.length; start(); }, n * 1000);
+  }
+
+  function start() {
+    clearAdvance();
+    paused = false; pauseBtn.textContent = "Pause"; sumEl.textContent = "";
+    select(current);
+    state.running = true;
+    requestAnimationFrame(step);
+  }
+
+  buildLanes(); buildTabs(); pickLane(OURS); select(0);
+  $("replayBtn").addEventListener("click", start);
+  pauseBtn.addEventListener("click", function () {
+    paused = !paused;
+    pauseBtn.textContent = paused ? "Play" : "Pause";
+    if (paused) { state.running = false; clearAdvance(); freeScroll(true); return; }
+    if (state.t >= state.arDoneT) finish();
+    else { freeScroll(false); state.running = true; state.last = null; requestAnimationFrame(step); }
+  });
+  var rateBtns = document.querySelectorAll("[data-rate]");
+  each(rateBtns, function (b) {
+    b.addEventListener("click", function () {
+      each(rateBtns, function (x) { x.classList.toggle("is-on", x === b); });
+      rate = parseFloat(b.dataset.rate); start();
+    });
+  });
+  var seen = false;
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver(function (es) {
+      es.forEach(function (e) { if (e.isIntersecting && !seen) { seen = true; start(); } });
+    }, { threshold: 0.3 }).observe(raceEl);
+  } else { start(); }
+
+  /* ---------------- Method diagram ---------------- */
+  var NS = "http://www.w3.org/2000/svg", svg = $("diagram");
+  function S(tag, at, st, parent, txt) {
+    var e = document.createElementNS(NS, tag);
+    for (var k in at) e.setAttribute(k, at[k]);
+    if (st) { e.setAttribute("data-s", st); e.style.transition = "opacity .4s"; }
+    if (txt != null) e.textContent = txt;
+    (parent || svg).appendChild(e); return e;
+  }
+  function T(x, y, txt, at, st) {
+    var a = { x: x, y: y, "font-size": 14, fill: G600 };
+    for (var k in at) a[k] = at[k];
+    return S("text", a, st, null, txt);
+  }
+  (function diagram() {
+    var X0 = 128, DX = 40, N = 6, top = 66, mid = 200, bot = 330, B0 = 424, BD = 38, BN = 5, acc = 3;
+    var defs = S("defs", {}), mk = S("marker", { id: "arr", viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto" }, 0, defs);
+    S("path", { d: "M0 0 L10 5 L0 10 z", fill: RED }, 0, mk);
+    S("rect", { x: 100, y: top, width: 526, height: bot - top, fill: "#ffffff" });
+    T(0, top + 20, "Final"); T(0, top + 38, "layers");
+    T(0, mid + 34, "First"); T(0, mid + 52, "layers");
+    S("line", { x1: 0, x2: 626, y1: mid, y2: mid, stroke: G400, "stroke-dasharray": "3 4" });
+    T(0, mid - 7, "Middle", { fill: "#000000" });
+    for (var i = 0; i < N; i++) {
+      var x = X0 + i * DX, ok = i <= acc;
+      S("rect", { x: x - 11, y: top + 5, width: 22, height: bot - top - 10, fill: G800 }, 1);
+      if (!ok) S("rect", { x: x - 11, y: top + 5, width: 22, height: bot - top - 10, fill: G200 }, 2);
+      T(x, bot + 24, i ? "d" + i : "x", { "text-anchor": "middle", fill: "#000000" });
+      if (i) T(x, top - 10, ok ? "✓" : "✕", { "text-anchor": "middle", fill: ok ? "#000000" : G400, "font-size": 15 }, 2);
+    }
+    T(X0 - 11, bot + 50, "Last token and its drafts");
+    var bx = X0 + acc * DX;
+    S("rect", { x: bx - 13, y: top - 60, width: 26, height: 26, fill: RED }, 2);
+    T(bx, top - 42, "b", { "text-anchor": "middle", fill: "#ffffff", "font-size": 15 }, 2);
+    T(bx - 22, top - 42, "Bonus token", { "text-anchor": "end", fill: "#000000" }, 2);
+    S("circle", { cx: bx, cy: mid, r: 8, fill: RED, stroke: "#ffffff", "stroke-width": 2 }, 3);
+    S("path", { d: "M" + (bx + 10) + " " + mid + " H " + (B0 - 20), fill: "none", stroke: RED, "stroke-width": 2.5, "marker-end": "url(#arr)" }, 3);
+    S("path", { d: "M" + (bx + 14) + " " + (top - 47) + " H 372 V " + (mid - 2), fill: "none", stroke: RED, "stroke-width": 1.5, "stroke-dasharray": "4 4" }, 3);
+    for (var j = 0; j < BN; j++) {
+      var y = B0 + j * BD;
+      S("rect", { x: y - 11, y: top + 5, width: 22, height: mid - top - 5, fill: RED }, 4);
+      S("path", { d: "M" + y + " " + (top + 1) + " V " + (top - 12), stroke: RED, "stroke-width": 2, "marker-end": "url(#arr)" }, 4);
+    }
+    T(B0 - 11, top - 26, "Next block, all at once", { fill: "#000000" }, 4);
+    T(B0 - 11, mid + 34, "Drafting skips", {}, 4);
+    T(B0 - 11, mid + 52, "the first layers", {}, 4);
+  })();
+  var stepEls = document.querySelectorAll(".step"), cur = 1, autoTimer = null;
+  function setStep(n) {
+    cur = n;
+    each(svg.querySelectorAll("[data-s]"), function (e) { e.style.opacity = (+e.getAttribute("data-s") <= n) ? "" : "0"; });
+    each(stepEls, function (e) { e.classList.toggle("is-on", +e.dataset.step === n); });
+  }
+  each(stepEls, function (e) { e.querySelector("button").addEventListener("click", function () { clearInterval(autoTimer); setStep(+e.dataset.step); }); });
+  setStep(4);
+  if (!reduceMotion) { setStep(1); autoTimer = setInterval(function () { setStep(cur % 4 + 1); }, 3200); }
+
+  /* ---------------- Results ---------------- */
+  var COLS = ["Math", "Code", "Chat", "Knowledge", "Mean"], TEMPS = ["T0", "T1"], TEMPNAMES = ["Greedy", "Sampling"];
+  function seg(box, label, names, on, pick) {
+    var g = el("div", "seg light"); g.setAttribute("role", "group"); g.setAttribute("aria-label", label);
+    names.forEach(function (c, i) {
+      var b = el("button", "seg-btn" + (i === on ? " is-on" : ""), c);
+      b.type = "button"; b.setAttribute("aria-pressed", i === on);
+      b.addEventListener("click", function () {
+        each(g.children, function (x) { x.classList.toggle("is-on", x === b); x.setAttribute("aria-pressed", x === b); });
+        pick(i);
+      });
+      g.appendChild(b);
+    });
+    box.appendChild(g);
+  }
+  function table(t, heads, rows) {
+    t.innerHTML = "";
+    var th = el("thead"), hr = el("tr"), tb = el("tbody");
+    heads.forEach(function (h) { var c = el("th", "", h); c.scope = "col"; hr.appendChild(c); });
+    th.appendChild(hr); t.appendChild(th);
+    rows.forEach(function (r) {
+      var tr = el("tr", r[0] === OURS ? "is-ours" : "");
+      r.forEach(function (v) { tr.appendChild(el("td", "", v)); }); tb.appendChild(tr);
+    });
+    t.appendChild(tb);
+  }
+  // One bar chart with its own temperature and category switches.
+  function chart(o) {
+    var temp = "T0", col = 4, tg = o.data;
+    function val(n, v, times) {
+      if (v == null) return "–";
+      return fmt(v, tg.short && n === OURS ? 1 : 2) + (times ? "×" : "");
+    }
+    function draw() {
+      var D = tg[temp], box = $(o.bars), max = 6;
+      box.innerHTML = "";
+      var head = el("div", "bar-row head");
+      ["Method", "", "Speedup", col === 4 ? "Tokens per round" : ""].forEach(function (h, i) { head.appendChild(el("span", i > 1 ? "r" : "", h)); });
+      box.appendChild(head);
+      Object.keys(D).sort(function (a, b) { return D[b][col] - D[a][col]; }).forEach(function (n) {
+        var row = el("div", "bar-row" + (n === OURS ? " is-ours" : ""));
+        row.setAttribute("role", "listitem");
+        var track = el("div", "bar-track"), fill = el("div", "bar-fill");
+        track.appendChild(fill); row.appendChild(el("span", "bar-name", n)); row.appendChild(track);
+        row.appendChild(el("span", "bar-val", val(n, D[n][col], true)));
+        row.appendChild(el("span", "bar-tau", col === 4 ? val(n, D[n][5]) : ""));
+        box.appendChild(row);
+        requestAnimationFrame(function () { fill.style.width = (100 * D[n][col] / max) + "%"; });
+      });
+      if (o.axis) {
+        var foot = el("div", "bar-row foot"), ax = el("div", "axis");
+        for (var a = 0; a <= max; a++) { var s = el("span", "", a + "×"); s.style.left = (100 * a / max) + "%"; ax.appendChild(s); }
+        foot.appendChild(el("span")); foot.appendChild(ax); box.appendChild(foot);
+      }
+      if (tg.benches) {
+        var B = tg[temp === "T0" ? "B0" : "B1"];
+        table($(o.table), ["Method"].concat(tg.benches, ["Mean"]), Object.keys(B).map(function (n) { return [n].concat(B[n].concat(D[n][4]).map(function (v) { return val(n, v); })); }));
+      } else table($(o.table), ["Method"].concat(COLS, ["Tokens per round (mean)"]), Object.keys(D).map(function (n) { return [n].concat(D[n].map(function (v, i) { return val(n, v, i < 5); })); }));
+    }
+    seg($(o.controls), "Decoding", TEMPNAMES, 0, function (i) { temp = TEMPS[i]; draw(); });
+    seg($(o.controls), "Category", COLS, 4, function (i) { col = i; draw(); });
+    draw();
+  }
+  chart({ data: MAIN, controls: "mainControls", bars: "mainBars", table: "mainTable" });
+  var SUB = R.targets["Qwen3-8B"];
+  $("resLede").textContent = SUB.note.replace(/ · /g, ", ") + ". " + SUB.baselineNote;
+  chart({ data: SUB, controls: "subControls", bars: "bars", table: "resTable", axis: true });
+
+  var gridTemp = "T0";
+  seg($("gridControls"), "Decoding", TEMPNAMES, 0, function (i) { gridTemp = TEMPS[i]; grid(); });
+  function grid() {
+    var t = $("grid3"), D = R.grid[gridTemp], wins = 0, all = 0, hr = el("tr"), th = el("thead"), tb = el("tbody");
+    t.innerHTML = "";
+    [""].concat(R.gpus).forEach(function (h) { var c = el(h ? "th" : "td", "", h); if (h) c.scope = "col"; hr.appendChild(c); });
+    th.appendChild(hr); t.appendChild(th);
+    Object.keys(D).forEach(function (m) {
+      var tr = el("tr"), name = el("th", "", m); name.scope = "row"; tr.appendChild(name);
+      D[m].forEach(function (v) {
+        var lost = Array.isArray(v), td = el("td", lost ? "" : "win", fmt(lost ? v[0] : v, 2) + "×");
+        if (lost) td.appendChild(el("small", "", v[1] + " " + fmt(v[2], 2) + "×")); else wins += 1;
+        all += 1; tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    });
+    t.appendChild(tb);
+    $("gridLede").textContent = "JumpSpec is the fastest in " + (wins === 9 ? "all nine" : wins === 7 ? "seven of nine" : wins + " of " + all) + " pairings" + (gridTemp === "T0" ? "." : " under sampling.");
+  }
+  grid();
+
+  /* ---------------- Layer placement and tokens per round ---------------- */
+  (function place() {
+    var box = $("place"), pl = R.placement;
+    function row(cls, cells) {
+      var r = el("div", "pl-row " + cls); r.setAttribute("role", "row");
+      cells.forEach(function (c) { r.appendChild(c); }); box.appendChild(r);
+    }
+    function cell(cls, txt, head) { var c = el("span", cls, txt); c.setAttribute("role", head ? "columnheader" : "cell"); return c; }
+    row("head", [cell("", "Layers", true), cell("pl-dir", "First to last", true), cell("r", "Tokens per round", true), cell("r", "Speedup", true)]);
+    pl.rows.forEach(function (p, i) {
+      var strip = cell("pl-strip"), n;
+      for (n = 0; n < pl.layers; n++) strip.appendChild(el("i", p[1](n) ? "on" : ""));
+      row(i === pl.rows.length - 1 ? "is-ours" : "", [cell("", p[0]), strip, cell("r pl-tau", fmt(p[2], 2)), cell("r pl-spd", fmt(p[3], 2) + "×")]);
+    });
+  })();
+  (function yields() {
+    var D = R.targets["Qwen3-8B"].T0;
+    [OURS, "DSpine"].forEach(function (k) {
+      var r = el("div", "yl-row" + (k === OURS ? " is-ours" : "")), sq = el("div", "yl-sq"), v = D[k][5];
+      for (var i = 0; i < 7; i++) {
+        var b = el("i"), f = el("b"); f.style.width = (100 * Math.max(0, Math.min(1, v - i))) + "%"; b.appendChild(f); sq.appendChild(b);
+      }
+      r.appendChild(el("span", "yl-name", k)); r.appendChild(sq);
+      var n = el("div", "yl-num"); n.appendChild(el("strong", "", fmt(v, 2))); n.appendChild(el("span", "", fmt(D[k][4], 2) + "× speedup"));
+      r.appendChild(n); $("yield").appendChild(r);
+    });
+  })();
+
+  /* ---------------- Sweeps ---------------- */
+  // Brand rule: ours red, baselines black and gray. Dashes and direct labels keep the grays apart.
+  var LINE = { "JumpSpec": [RED, 3, ""], "DSpark": ["#000000", 1.6, ""], "DSpine": [G600, 1.6, ""], "DFlash 2": [G400, 1.6, ""], "SoloSpec": [G600, 1.6, "5 4"] };
+  function sweep(id, data, ymax, xlab, xf, mark) {
+    var root = $(id), W = 560, H = 350, L = 40, Rr = 92, Tp = 12, B = 48, X = data.x, n = X.length;
+    function xs(v) { return L + 10 + Math.log2(v / X[0]) / Math.log2(X[n - 1] / X[0]) * (W - L - Rr - 20); }
+    function ys(v) { return Tp + (ymax - v) / (ymax - .5) * (H - Tp - B); }
+    function A(tag, at, txt) { return S(tag, at, 0, root, txt); }
+    for (var v = 1; v <= Math.floor(ymax); v++) {
+      A("line", { x1: L, x2: W - Rr, y1: ys(v), y2: ys(v), stroke: v === 1 ? G400 : G200 });
+      A("text", { x: L - 8, y: ys(v) + 5, "text-anchor": "end", "font-size": 14, fill: G600, "class": "m" }, v + "×");
+    }
+    X.forEach(function (c) { A("text", { x: xs(c), y: H - B + 22, "text-anchor": "middle", "font-size": 14, fill: G600, "class": "m" }, xf(c)); });
+    A("text", { x: (L + W - Rr) / 2, y: H - 4, "text-anchor": "middle", "font-size": 14, fill: G600 }, xlab);
+    var names = Object.keys(data.series), labs = [];
+    names.sort(function (a, b) { return (a === OURS) - (b === OURS) || (!!LINE[a]) - (!!LINE[b]); }).forEach(function (k) {
+      var st = LINE[k] || [G200, 1.2, ""], pts = data.series[k];
+      A("path", { d: pts.map(function (v, i) { return (i ? "L" : "M") + xs(X[i]).toFixed(1) + " " + ys(v).toFixed(1); }).join(" "), fill: "none", stroke: st[0], "stroke-width": st[1], "stroke-dasharray": st[2], "stroke-linejoin": "round" });
+      pts.forEach(function (v, i) {
+        var c = A("circle", { cx: xs(X[i]), cy: ys(v), r: k === OURS ? 4.5 : LINE[k] ? 3 : 2, fill: st[0] });
+        S("title", {}, 0, c, k + ", " + xf(X[i]) + ": " + fmt(v, 2) + "×");
+      });
+      if (LINE[k]) labs.push({ k: k, y: ys(pts[n - 1]), c: st[0] });
+    });
+    labs.push({ k: "Others", y: ys(data.series["EAGLE-3"][n - 1]), c: G400 });
+    labs.sort(function (a, b) { return a.y - b.y || (b.k === OURS) - (a.k === OURS); });
+    for (var i = 1; i < labs.length; i++) labs[i].y = Math.max(labs[i].y, labs[i - 1].y + 16);
+    var over = labs[labs.length - 1].y - (H - B); // keep the last label above the axis
+    if (over > 0) for (i = labs.length - 1; i >= 0; i--) labs[i].y = Math.min(labs[i].y, (i === labs.length - 1 ? H - B : labs[i + 1].y - 16));
+    if (mark) A("text", { x: xs(X[n - 1]), y: ys(data.series[OURS][n - 1]) - 12, "text-anchor": "middle", "font-size": 17, "font-weight": 600, fill: RED, "class": "m" }, fmt(data.series[OURS][n - 1], 2) + "×");
+    labs.forEach(function (o) { A("text", { x: xs(X[n - 1]) + 12, y: o.y + 5, "font-size": 14, fill: o.k === "DFlash 2" || o.k === "Others" ? G600 : o.c, "font-weight": o.k === OURS ? 600 : 400 }, o.k); });
+  }
+  sweep("batchChart", R.batch, 4.4, "Batch size", String);
+  sweep("ctxChart", R.context, 3.1, "Context length (tokens)", function (c) { return c + "K"; }, true);
+
+  /* ---------------- Copy buttons ---------------- */
+  each(document.querySelectorAll("[data-copy]"), function (b) {
+    b.addEventListener("click", function () {
+      var src = $(b.dataset.copy);
+      function sel() { var r = document.createRange(); r.selectNodeContents(src); var s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+      function ok() { b.textContent = "Copied"; setTimeout(function () { b.textContent = "Copy"; }, 1400); }
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(src.textContent).then(ok, sel); else sel();
+    });
+  });
+})();

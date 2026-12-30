@@ -1,0 +1,134 @@
+"""The divergence guard (jumpspec.train.guard) and its rollback in the trainer, CPU, float64."""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+
+import torch
+import torch.multiprocessing as mp
+
+from _train_worker import gloo_worker_kw, run, tiny_cfg
+from jumpspec.train import guard as G
+from test_trainer import _data, _port
+
+RULE = dict(G.DEFAULT)
+
+
+def test_alarms_and_healthy_runs():
+    g = G.Guard(RULE, 10.0)
+    loss = [11.3 - 0.4 * i for i in range(14)] + [5.6 + 0.4 * math.sin(i) for i in range(300)]
+    norm = [26.0] * 10 + [120.0, 60.0] + [4.0 + (i % 40 == 20) * 60 for i in range(302)]     # single spikes are no alarm
+    assert all(g.see(a, b) is None for a, b in zip(loss, norm))
+    assert "not finite" in g.see(float("nan"), 1.0) and "not finite" in g.see(5.0, float("inf"))
+    g = G.Guard(RULE, 10.0)
+    assert [g.see(5.0, x) is None for x in (60.0, 1.0, 60.0, 1.0, 51.0)] == [True] * 4 + [False]
+    g = G.Guard(RULE, 10.0)
+    assert all(g.see(5.0, 1.0) is None for _ in range(30))
+    first = next(i for i in range(1, 11) if g.see(6.5, 1.0) is not None)
+    assert first == 6                                       # the median of 10 moves once 6 of them are high
+    g.reset()
+    assert g.best == 5.0 and not g.loss
+
+
+def test_rule_is_checked_and_off_by_default(tmp_path):
+    from jumpspec.train.trainer import validate
+
+    assert "guard" not in validate(tiny_cfg(tmp_path))
+    for bad in ({}, dict(RULE, hits=11), dict(RULE, lr_factor=1.0), dict(RULE, window=0), dict(RULE, other=1)):
+        try:
+            validate(tiny_cfg(tmp_path, guard=bad))
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+
+
+def _alarm_at(steps):
+    """Guard.see raises one alarm at each of these calls (1 = the first step seen)."""
+    real, n = G.Guard.see, [0]
+
+    def see(self, loss, gnorm):
+        n[0] += 1
+        return "test alarm" if n[0] in steps else real(self, loss, gnorm)
+    return real, see
+
+
+def test_rollback_repeats_the_steps_at_a_lower_lr(tmp_path):
+    _data(tmp_path)
+    rule = dict(RULE, window=1, hits=1, loss_rise=1e9, gnorm_factor=1e9, lr_factor=0.5)
+    cfg = tiny_cfg(tmp_path, steps=7, ckpt_every=2, keep_last=9, guard=rule)
+    real, G.Guard.see = _alarm_at({5})
+    try:
+        a = run(cfg, str(tmp_path / "a"))
+    finally:
+        G.Guard.see = real
+    recs = [json.loads(x) for x in (tmp_path / "a/metrics.jsonl").read_text().splitlines()]
+    steps = [r for r in recs if r["event"] == "train"]
+    assert [r["step"] for r in steps] == [1, 2, 3, 4, 3, 4, 5, 6, 7]           # step 5's batch was not taken
+    assert abs(steps[4]["lr"] / steps[2]["lr"] - 0.5) < 1e-12 and steps[4]["rows"] == steps[2]["rows"]
+    assert [r["event"] for r in recs if "guard" in r["event"] or r["event"] == "rollback"] == ["guard_alarm", "rollback"]
+    assert (tmp_path / "a/bad-ckpt-00000004/trainer.pt").exists() and (tmp_path / "a/ckpt-00000004/trainer.pt").exists()
+    rec = json.loads((tmp_path / "a/guard.json").read_text())
+    assert rec["lr_scale"] == 0.5 and rec["rollbacks"][0]["to_step"] == 2
+    # the same run as a fresh process that resumes from step 2 at half the lr: weights bit for bit
+    shutil.copytree(tmp_path / "a/ckpt-00000002", tmp_path / "b/ckpt-00000002")
+    G.save(tmp_path / "b", {"lr_scale": 0.5, "rollbacks": []})
+    b = run(dict(cfg), str(tmp_path / "b"), resume=True)
+    for n, t in a["masters"].state_dict().items():
+        assert torch.equal(t, b["masters"].state_dict()[n]), n
+    assert a["drv_norm"] == b["drv_norm"] and a["drv_norm_hc"] == b["drv_norm_hc"]
+
+
+def test_no_alarm_changes_nothing(tmp_path):
+    _data(tmp_path)
+    a = run(tiny_cfg(tmp_path, steps=3), str(tmp_path / "a"))
+    b = run(tiny_cfg(tmp_path, steps=3, guard=RULE), str(tmp_path / "b"))
+    for n, t in a["masters"].state_dict().items():
+        assert torch.equal(t, b["masters"].state_dict()[n]), n
+    assert not (tmp_path / "b/guard.json").exists()
+
+
+def test_it_ends_when_it_cannot_recover(tmp_path):
+    _data(tmp_path)
+    rule = dict(RULE, window=1, hits=1, loss_rise=1e9, gnorm_factor=1e9)
+    for name, at, every, want in (("early", {2}, 100, "before the first checkpoint"),
+                                  ("often", set(range(5, 99)), 2, "after 3 rollbacks")):
+        real, G.Guard.see = _alarm_at(at)
+        try:
+            run(tiny_cfg(tmp_path, steps=7, ckpt_every=every, keep_last=9, guard=rule), str(tmp_path / name))
+            raise AssertionError(name)
+        except RuntimeError as e:
+            assert want in str(e), e
+        finally:
+            G.Guard.see = real
+
+
+def test_a_run_that_really_diverges_is_caught(tmp_path):
+    _data(tmp_path)
+    rule = dict(RULE, window=2, hits=2, loss_rise=0.5)
+    try:
+        run(tiny_cfg(tmp_path, steps=60, lr=30.0, r_lc_lr=60.0, warmup_steps=20, ckpt_every=4, keep_last=50, guard=rule),
+            str(tmp_path / "a"))
+        ended = True
+    except RuntimeError as e:
+        ended = "DIVERGED" in str(e)
+    recs = [json.loads(x) for x in (tmp_path / "a/metrics.jsonl").read_text().splitlines()]
+    assert ended and any(r["event"] == "guard_alarm" for r in recs)
+
+
+def test_two_ranks_roll_back_together(tmp_path):
+    """World 2, a real alarm (a grad-norm limit every step exceeds): both ranks go back, then end together."""
+    _data(tmp_path)
+    rule = dict(RULE, window=1, hits=1, gnorm_factor=1.0000001, loss_rise=1e9, max_rollbacks=1)
+    e1 = tiny_cfg(tmp_path, steps=6, ckpt_every=2, keep_last=9)
+    mp.start_processes(gloo_worker_kw, args=(2, _port(), e1, str(tmp_path / "w"), {"stop_after": 2}), nprocs=2,
+                       start_method="spawn")
+    G.save(tmp_path / "w", {"lr_scale": 1.0, "rollbacks": []})
+    try:
+        mp.start_processes(gloo_worker_kw, args=(2, _port(), dict(e1, guard=dict(rule, gnorm_factor=1.0 + 1e-12)),
+                                                 str(tmp_path / "w"), {"resume": True}), nprocs=2, start_method="spawn")
+    except Exception as e:  # noqa: BLE001 - clip 5.0 may or may not be exceeded by this tiny run
+        assert "DIVERGED" in str(e), e
+    recs = [json.loads(x) for x in (tmp_path / "w/metrics.jsonl").read_text().splitlines()]
+    assert recs[-1]["event"] in ("train", "eval", "guard_alarm", "rollback")

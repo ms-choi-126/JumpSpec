@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jumpspec"
+version = "0.1.0"
+description = "Training code for JumpSpec adapters"
+requires-python = ">=3.12"
+license = "LicenseRef-JumpSpec-Preview"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "src/jumpspec/model/fla/NOTICE", "src/jumpspec/model/fla/LICENSE-APACHE-2.0"]
+classifiers = ["Private :: Do Not Upload"]
+dependencies = [
+  "torch==2.13.0",
+  "triton==3.7.1",
+  "numpy",
+  "safetensors",
+  "transformers>=5.12",
+  "tokenizers",
+  "huggingface_hub",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+generate = ["vllm==0.29.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"jumpspec.train" = ["configs/*.json"]
+"jumpspec.model.fla" = ["LICENSE-APACHE-2.0", "NOTICE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

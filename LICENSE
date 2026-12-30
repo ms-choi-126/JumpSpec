@@ -1,0 +1,62 @@
+JumpSpec Preview Notice
+
+Copyright (c) 2026 The JumpSpec authors. All rights reserved.
+
+This repository and its project page are a preview, published so that they can
+be reviewed before the release. No license is granted.
+
+1. Covered material
+
+   "Material" means everything in this repository and on the project page,
+   including code, text, figures, results, data, configurations and any model
+   weights linked from them, except the third-party material in section 4.
+
+2. What you may do
+
+   You may read the Material on GitHub and on the project page. The GitHub
+   Terms of Service also let GitHub users view and fork a public repository
+   within GitHub. Nothing in this notice removes rights that you have under
+   those terms or under applicable law.
+
+3. What needs prior written permission
+
+   Without prior written permission from the authors you may not:
+
+   a. copy, download for use, run, modify, translate or create derivative works
+      of the Material,
+   b. publish, distribute, sublicense, sell or host the Material or any part
+      of it,
+   c. use the Material in a product or service, or for any commercial purpose,
+   d. use the Material to train, fine-tune, distill or evaluate a machine
+      learning model or dataset,
+   e. present the Material, its text, figures or results as your own, or remove
+      this notice.
+
+   No patent, trademark or other right is granted, expressly or by implication.
+
+4. Third-party material
+
+   This notice does not apply to third-party material, which stays under its
+   own license:
+
+   - src/jumpspec/model/fla/ contains modified code from flash-linear-attention,
+     SGLang and batch_invariant_ops. See src/jumpspec/model/fla/NOTICE and
+     src/jumpspec/model/fla/LICENSE-APACHE-2.0.
+   - src/jumpspec/model/rlc.py adapts the refinement head of DSpine from SpecForge,
+     which is licensed under the MIT License. See THIRD_PARTY_NOTICES.md.
+   - sglang/jumpspec.patch contains and changes parts of SGLang, which is
+     licensed under the Apache License, Version 2.0. Those parts stay under that
+     license.
+
+   Product names, model names and logos belong to their owners.
+
+5. No warranty
+
+   THE MATERIAL IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED. THE AUTHORS ARE NOT LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY
+   ARISING FROM THE MATERIAL OR ITS USE.
+
+6. Later release
+
+   The authors may release some or all of the Material under another license.
+   That license applies only from its release, and only to what it names.

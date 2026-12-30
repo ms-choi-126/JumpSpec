@@ -1,0 +1,36 @@
+"""The exported folder holds every trained tensor unchanged, under the names the server reads."""
+
+import json
+
+import pytest
+import torch
+from safetensors.torch import load_file
+
+from jumpspec.model.jumpspec import save_adapters
+from jumpspec.train.export import export
+from test_jumpspec_step import make_model
+
+
+def test_export(tmp_path):
+    model = make_model("scan")
+    save_adapters(model, tmp_path / "adapters.pt",
+                  extra={"config": {"lr": 1.0, "train_data": "/private/path"}, "step": 7})
+    cfg = export(tmp_path, tmp_path / "out")
+    assert cfg == json.loads((tmp_path / "out/jumpspec_config.json").read_text())
+    assert cfg["draft_start_layer"] == model.L0 and cfg["num_hidden_layers"] == model.n
+    assert cfg["block_size"] == model.block and cfg["lora_scale"] == model.alpha / model.rank
+
+    left = load_file(tmp_path / "out/model.safetensors")
+    head = {f"readouts.{model.n - 1}.weight": "readout", f"writes.{model.n - 1}.weight": "write"}
+    for name, value in model.trainable().items():
+        if name.startswith("r_lc."):
+            name = name.removeprefix("r_lc.")
+            name = "head." + head.get(name, name.removesuffix(".weight"))
+        name = name.removeprefix("target.").replace("late_bonus.", "bonus.")
+        assert torch.equal(left.pop(name), value.detach()), name
+    assert sorted(left) == ["head.basis.directions", "head.basis.mean", "head.basis.values"]
+
+    record = json.loads((tmp_path / "out/training.json").read_text())
+    assert record["step"] == 7 and record["config"] == {"lr": 1.0}
+    with pytest.raises(FileExistsError):
+        export(tmp_path, tmp_path / "out")
