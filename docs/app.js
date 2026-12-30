@@ -17,9 +17,6 @@
   function fmt(x, d) { return x.toFixed(d); }
   function each(list, f) { Array.prototype.forEach.call(list, f); }
 
-  /* Preview state */
-  $("previewBar").hidden = !(R.preview || P.placeholder);
-
   $("mainHead").textContent = speedText(OURS);
   document.querySelectorAll("#heroStats .stat").forEach(function (el) {
     var h = R.hero[el.dataset.target], note = el.querySelector(".note");

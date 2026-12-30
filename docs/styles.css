@@ -57,18 +57,17 @@ button { font: inherit; color: inherit; }
 .hero-sub { font-family: var(--head); font-size: clamp(1.5rem, 3.6vw, 3rem); line-height: 1.15; letter-spacing: -.015em; margin-top: 1.2rem; }
 .hero-sub em { font-style: normal; color: var(--red); }
 .hero-lede { margin-top: 1.4rem; max-width: none; color: var(--g200); font-size: 1.125rem; }
-.badge { display: inline-block; margin-bottom: 1.4rem; padding: .4rem .85rem; border-radius: 8px; background: var(--g800); color: var(--white); font-size: .875rem; line-height: 1.4; }
 .hero .btn-solid { background: var(--white); color: var(--black); }
 .hero .btn-solid:hover { background: var(--g200); }
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
-.stat { border: 1px solid var(--g800); border-radius: var(--radius); padding: 1.4rem 1.5rem; background: #0b0b0b; }
-.stat dt { font-size: 1.0625rem; color: var(--g200); }
-.num { font-family: var(--head); font-size: clamp(2.6rem, 6vw, 5.4rem); line-height: 1.05; letter-spacing: -.035em; margin-top: .4rem; font-variant-numeric: tabular-nums; }
+.stat { border: 1px solid var(--g800); border-radius: var(--radius); padding: 1rem 1.2rem; background: #0b0b0b; }
+.stat dt { font-size: .9375rem; color: var(--g200); }
+.num { font-family: var(--head); font-size: clamp(2.4rem, 4.4vw, 3.3rem); line-height: 1.05; letter-spacing: -.035em; margin-top: .25rem; font-variant-numeric: tabular-nums; }
 .stat:first-child { border-color: var(--red); }
 .stat:first-child .num, #mainHead { color: var(--red); }
 .stats-cond { margin-top: 1.3rem; font-size: .875rem; line-height: 1.5; color: var(--g400); }
-.note small { display: block; font-size: .8125rem; color: var(--g400); }
-.note { margin-top: .5rem; font-size: 1rem; color: var(--g200); line-height: 1.45; }
+.note small { display: block; font-size: .75rem; color: var(--g400); }
+.note { margin-top: .35rem; font-size: .875rem; color: var(--g200); line-height: 1.45; }
 
 /* sections */
 .section-head h2 { font-size: clamp(2rem, 4.2vw, 3.5rem); line-height: 1.06; letter-spacing: -.02em; }
