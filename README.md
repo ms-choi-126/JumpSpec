@@ -15,11 +15,11 @@
 
 JumpSpec is a speculative decoding method that reuses the frozen target model to draft. A low-rank adapter lets the last
 half of the target's layers draft a block of tokens in parallel, reading the prefix from the key–value cache that
-verification already filled. There is no separate draft model to load, and the unmodified target verifies every token, so
-the output distribution stays the same.
+verification already filled. No separate draft model is trained, and the unmodified target verifies every token, so the
+output distribution stays the same.
 
-- **Fast on Qwen3.8-27B.** 4.36× the speed of autoregressive decoding, against 3.83× for DSpine, the fastest baseline
-  (+14%), with greedy decoding on a GB300.
+- **Fast on Qwen3.8-27B.** A mean speedup of 4.36× over autoregressive decoding, 14% higher than the 3.83× of DSpine,
+  the fastest baseline, with greedy decoding on a GB300.
 - **Fast across models.** 3.86–4.97× the speed of autoregressive decoding over 11 benchmarks, and the fastest method in
   all nine pairings of three smaller models and three GPUs with greedy decoding.
 - **More tokens per round.** 21% more than DSpine, the fastest baseline, on Qwen3-8B.
@@ -47,7 +47,7 @@ Mean speedup over autoregressive decoding in the same engine. Greedy decoding, b
 | Qwen3-4B | 4.12× | 4.09× | 4.48× |
 | Llama-3.2-3B | 4.05× | 3.86× | 4.22× |
 
-Against eight of our 13 baselines on Qwen3-8B and one H200. All trained drafters use the same corpus for about one epoch.
+Against eight of our 12 baselines on Qwen3-8B and one H200. All trained drafters use the same corpus for about one epoch.
 
 | Method | Math | Code | Chat | Knowledge | Mean | Tokens per round |
 |---|---:|---:|---:|---:|---:|---:|
@@ -78,8 +78,7 @@ Qwen3.8-27B, sampling, larger batches and longer contexts are on the
 JumpSpec runs in SGLang and vLLM for Qwen3.8-27B and the Qwen3 models. Llama is not supported yet. Both need one NVIDIA
 GPU per replica and an unquantized bfloat16 target. The adapter
 sets the first draft layer and the block size. The adapters are trained and measured with thinking turned off. Both
-integrations draft in bfloat16 and are slower than the results above, which come from our research engine with quantized
-draft weights.
+integrations draft in bfloat16 and are slower than the results above, which use quantized draft weights.
 
 ### SGLang
 
