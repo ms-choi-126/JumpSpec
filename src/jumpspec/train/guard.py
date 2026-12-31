@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import statistics
 from collections import deque
 from pathlib import Path
@@ -128,10 +129,19 @@ def save(out: Path, rec: dict) -> None:
     os.replace(tmp, Path(out) / FILE)
 
 
+def named(out: Path) -> list[Path]:
+    """The folders of OUT with a name that the trainer gives a checkpoint, oldest first: not a copy beside them."""
+    return sorted(p for p in Path(out).glob("ckpt-*") if re.fullmatch(r"ckpt-[0-9]{8}", p.name))
+
+
+def checkpoints(out: Path) -> list[Path]:
+    """The finished checkpoints of a run, oldest first."""
+    return [p for p in named(out) if (p / "trainer.pt").exists()]
+
+
 def newest(out: Path, limit: int) -> Path | None:
-    """The newest complete scheduled checkpoint of OUT that is not later than step ``limit``."""
-    done = [p for p in sorted(Path(out).glob("ckpt-*")) if p.name[5:].isdigit() and (p / "trainer.pt").exists()
-            and int(p.name[5:]) <= limit and not (p / OFF_SCHEDULE).exists()]
+    """The newest scheduled checkpoint of OUT that is not later than step ``limit``."""
+    done = [p for p in checkpoints(out) if int(p.name[5:]) <= limit and not (p / OFF_SCHEDULE).exists()]
     return done[-1] if done else None
 
 
@@ -169,8 +179,8 @@ def clean_ckpt(out: Path, step: int, window: int, rec: dict) -> tuple[Path | Non
 def set_aside(out: Path, after: int) -> list[str]:
     """Checkpoints later than ``after`` (written while the run was going wrong): renamed to bad-ckpt-*, not deleted."""
     moved = []
-    for p in sorted(Path(out).glob("ckpt-*")):
-        if p.name[5:].isdigit() and int(p.name[5:]) > after:
+    for p in named(out):
+        if int(p.name[5:]) > after:
             q = p.with_name("bad-" + p.name)
             n = 1
             while q.exists():
@@ -179,3 +189,19 @@ def set_aside(out: Path, after: int) -> list[str]:
             p.rename(q)
             moved.append(q.name)
     return moved
+
+
+def go_back(out: Path, rec: dict, to: int) -> list[str]:
+    """Write a rollback to step ``to`` into OUT. The record goes first and says that later checkpoints are still to be
+    set aside: a run that stops in between does not lose the lower lr, and ``finish`` does the rest."""
+    save(out, dict(rec, set_aside_after=to))
+    moved = set_aside(out, to)
+    save(out, rec)
+    return moved
+
+
+def finish(out: Path) -> None:
+    """Complete a rollback that was interrupted in ``go_back``."""
+    rec = read(out)
+    if rec is not None and "set_aside_after" in rec:
+        go_back(out, rec, rec.pop("set_aside_after"))

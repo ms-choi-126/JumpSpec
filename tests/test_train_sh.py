@@ -68,6 +68,8 @@ def test_steps_in_order(sh):
 
     code, text = step("export")
     assert code == 1 and "epoch2_3 has not finished" in text
+    (run / "epoch2_3" / "ckpt-00000006.backup2").mkdir(parents=True)                # a copy is no checkpoint to resume
+    (run / "epoch2_3" / "ckpt-00000006.backup2" / "trainer.pt").write_bytes(b"mine")
     code, text = step("epoch2_3")
     assert code == 0, text
     code, text = step("export")

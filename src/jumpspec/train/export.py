@@ -12,6 +12,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -83,6 +84,8 @@ def export(ckpt, out, base_model: str = TARGET_REPO) -> dict:
         raise FileExistsError(f"{out} exists")
     state = torch.load(ckpt / "adapters.pt" if ckpt.is_dir() else ckpt, map_location="cpu", weights_only=True)
     tensors, config, record = export_state(state, base_model)
+    if (named := re.fullmatch(r"ckpt-([0-9]{8})", ckpt.resolve().name)) and record["step"] != int(named[1]):
+        raise ValueError(f"{ckpt} holds the adapter of step {record['step']}")
     tmp = out.parent / f".{out.name}.tmp-{os.getpid()}"
     tmp.mkdir(parents=True)
     save_file(tensors, str(tmp / WEIGHTS), metadata={"format": "pt"})

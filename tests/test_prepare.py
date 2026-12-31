@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import unicodedata
 from pathlib import Path
@@ -429,6 +430,7 @@ def test_generate_resumes_after_only_the_ledger_was_written(tmp_path):
     led = Path(str(out) + ".manifest.json")
     led.write_text(json.dumps(json.loads(led.read_text()) | {"status": "in-progress", "rows_written": 0,
                                                              "bytes_written": 0, "requests_done": 0,
+                                                             "output_sha256": hashlib.sha256().hexdigest(),
                                                              "turns_regenerated": 0}))
     out.unlink()
     args.resume = True
@@ -447,3 +449,43 @@ def test_a_train_budget_is_met_or_refused(tmp_path):
         _build(tmp_path, "n7", heldout_ids=held, train_rows=7)
     with pytest.raises(SystemExit, match="no kept row has an id"):
         _build(tmp_path, "none", heldout_ids={"other"})
+
+
+def test_an_output_of_the_same_size_does_not_pass_for_another(tmp_path, monkeypatch):
+    """The content is checked, not only the size: of a complete output, and of the first part of one that goes on."""
+    monkeypatch.setitem(GC.RECIPE, "chunk_size", 2)
+    inp, out = tmp_path / "in-0.jsonl", tmp_path / "out-0.jsonl"
+    _write(inp, [{"id": f"extra-math-r{i}", "conversations": [{"role": "user", "content": f"question {i}"},
+                                                              {"role": "assistant", "content": ""}]}
+                 for i in range(6)])
+    args = argparse.Namespace(input=str(inp), output=str(out), model="mock", resume=False, verify_weights=False)
+
+    class Stops(_MockEngine):
+        def chat(self, messages_list):
+            if len(self.calls) == 1:
+                raise KeyboardInterrupt
+            return super().chat(messages_list)
+    with pytest.raises(KeyboardInterrupt):
+        GC.generate(args, engine=Stops())
+    args.resume, first = True, out.read_bytes()
+    out.write_bytes(first.replace(b"answer", b"ANSWER"))
+    with pytest.raises(SystemExit, match="not what its ledger describes"):
+        GC.generate(args, engine=_MockEngine())
+    out.write_bytes(first + b'{"half a li')                 # what a kill left after the last counted byte
+    assert GC.generate(args, engine=_MockEngine()) == 0 and len(out.read_text().splitlines()) == 6
+    assert PD.extra_sources([str(out)])[1] == []
+    out.write_bytes(out.read_bytes().replace(b"answer", b"ANSWER"))
+    assert any("not what its ledger describes" in f for f in PD.extra_sources([str(out)])[1])
+    with pytest.raises(SystemExit, match="not what its ledger describes"):
+        GC.generate(args, engine=_MockEngine())
+
+
+def test_a_heldout_split_that_stays_empty_is_refused(tmp_path):
+    """Two answers per conversation: one held-out row holds no whole conversation."""
+    rows = [_row(f"extra-math-t{i}", f"question {i}", "an answer " * 30, turn=k) for i in range(6) for k in (1, 3)]
+    for first, second in zip(rows[::2], rows[1::2]):
+        second["conversations"] = first["conversations"] + second["conversations"]
+    _write(tmp_path / "gen-0.jsonl", rows)
+    _ledger(tmp_path / "gen-0.jsonl", len(rows))
+    with pytest.raises(SystemExit, match="no whole conversation fits"):
+        _build(tmp_path, "one", heldout_rows=1)

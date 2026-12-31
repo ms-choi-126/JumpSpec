@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 
+import pytest
 import torch
 import torch.multiprocessing as mp
 
@@ -518,3 +519,55 @@ def _stopped_before_a_step(cfg, out, **kw):
         pass
     finally:
         T.set_lr = real
+
+
+def test_a_copy_beside_the_checkpoints_changes_nothing(tmp_path):
+    """Other folders whose names start with ckpt- are neither a step to go back to nor moved."""
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=12, ckpt_every=2, keep_last=9, guard=dict(RULE, window=3, hits=3))
+    runs = {}
+    for name in "ab":
+        run(cfg, str(tmp_path / name), stop_after=10)
+        if name == "b":
+            shutil.copytree(tmp_path / "b/ckpt-00000002", tmp_path / "b/ckpt-2")
+            shutil.copytree(tmp_path / "b/ckpt-00000004", tmp_path / "b/ckpt-9")
+        real, G.Guard.see = _alarm_at({1})
+        try:
+            runs[name] = run(cfg, str(tmp_path / name), resume=True)
+        finally:
+            G.Guard.see = real
+    back = [json.loads((tmp_path / name / "guard.json").read_text())["rollbacks"][0]["to_step"] for name in "ab"]
+    assert back == [4, 4] and _same_weights(runs["a"], runs["b"])
+    assert (tmp_path / "b/ckpt-2/trainer.pt").exists() and (tmp_path / "b/ckpt-9/trainer.pt").exists()
+
+
+@pytest.mark.parametrize("fails", ["set_aside", "save"])
+def test_a_rollback_that_is_cut_short_is_completed(tmp_path, monkeypatch, fails):
+    """The disk fails while later checkpoints are renamed or right after: the resume is that of a whole rollback."""
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=8, ckpt_every=2, keep_last=9, guard=dict(RULE, window=1, hits=1, loss_rise=1e9,
+                                                                         gnorm_factor=1e9))
+    whole, G.Guard.see = _alarm_at({7})
+    try:
+        a = run(cfg, str(tmp_path / "a"))
+    finally:
+        G.Guard.see = whole
+    keep, calls = getattr(G, fails), [0]
+
+    def broken(*args):
+        calls[0] += 1
+        if fails == "save" and calls[0] == 1:               # the plan is written, the final record is not
+            return keep(*args)
+        raise OSError("disk")
+    real, G.Guard.see = _alarm_at({7})
+    try:
+        monkeypatch.setattr(G, fails, broken)
+        with pytest.raises((OSError, RuntimeError)):
+            run(cfg, str(tmp_path / "b"))
+    finally:
+        G.Guard.see = real
+        monkeypatch.undo()
+    b = run(cfg, str(tmp_path / "b"), resume=True)
+    records = [json.loads((tmp_path / name / "guard.json").read_text()) for name in "ab"]
+    assert records[0] == records[1] and records[0]["lr_scale"] == RULE["lr_factor"]
+    assert a["train"]["lr"] == b["train"]["lr"] and _same_weights(a, b)

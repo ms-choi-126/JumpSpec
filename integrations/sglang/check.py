@@ -45,7 +45,8 @@ PROMPTS = [
 TIE = 1.5
 SHARE = 0.01
 OWNED = ("--speculative-algorithm", "--jumpspec-adapter-path", "--model-path", "--model", "--config", "--revision",
-         "--tokenizer-path", "--host", "--port", "--max-running-requests")
+         "--tokenizer-path", "--host", "--port", "--max-running-requests", "--max-running-requests-cap",
+         "--pp-max-micro-batch-size")
 
 
 class Server:
@@ -126,7 +127,10 @@ class Server:
         if [t for _, t, *_ in chosen] != ids or len(best) != len(ids):
             raise SystemExit("FAIL  the target returned no score for some tokens of an answer")
         pairs = [(b[0][0], c[0]) for b, c in zip(best, chosen)]         # a score that is not finite arrives as null
-        return [math.nan if None in p else p[0] - p[1] for p in pairs]
+        for i, p in enumerate(pairs):
+            if None in p or not all(map(math.isfinite, p)):
+                raise SystemExit(f"FAIL  the target's score of token {i} of an answer is not finite: {p}. See {self.log}")
+        return [b - c for b, c in pairs]
 
 
 def run(server, prompts, tokens):
@@ -175,8 +179,6 @@ def judge(answer, reference, gaps, stops):
     """(text for the table, is it complete, largest gap). `gaps` come from the target alone."""
     if problem := unfinished(answer, stops, spec=True):
         return f"BAD: {problem}", False, 0.0
-    if not all(map(math.isfinite, gaps)):
-        return "BAD: a score is not finite", False, math.inf
     worst = max(gaps)
     if worst > TIE:
         at = next(i for i, g in enumerate(gaps) if g > TIE)
@@ -261,9 +263,8 @@ def main():
                     bad += 1
                     print(f"BAD: {name}, prompt {i + 1}, {kind}: {problem}")
     flat = {name: [g for kind in ("one", "batch") for answer in gaps[name, kind] for g in answer] for name in ("js", "ar")}
-    share = {name: sum(not g <= 0 for g in x) / max(len(x), 1) for name, x in flat.items()}
-    own = flat["ar"]
-    own = max(own) if own and all(map(math.isfinite, own)) else math.inf
+    share = {name: sum(g > 0 for g in x) / max(len(x), 1) for name, x in flat.items()}
+    own = max(flat["ar"], default=math.inf)
     print(f"\ngreedy answers equal to the target's: {same} of {2 * len(prompts)}")
     print(f"largest gap to the target's best token: JumpSpec {worst:.3f}, the target's own answers {own:.3f} (limit {TIE})")
     print(f"tokens below the best one: JumpSpec {share['js']:.2%}, the target's own answers {share['ar']:.2%} (limit {SHARE:.0%})")

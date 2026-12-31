@@ -1,7 +1,7 @@
 """The verdicts of integrations/sglang/check.py, without a server."""
 import importlib.util
-import math
 import pathlib
+import sys
 
 import pytest
 
@@ -28,6 +28,30 @@ def test_judge():
     assert CHECK.judge(same, same, [0.0, 0.0, 0.2], {1}) == ("same", True, 0.2)
     assert CHECK.judge(_answer([5, 8, 7]), same, [0.0, 0.1, 0.0], {1}) == ("near tie at 1", True, 0.1)
     assert CHECK.judge(same, same, [0.0, 1.78, 0.0], {1}) == ("over the limit at 1", True, 1.78)
-    assert not CHECK.judge(same, same, [0.0, math.nan, 0.0], {1})[1]
     assert not CHECK.judge(_answer([5, 1, 7]), same, [0.0] * 3, {1})[1]          # went on after a stop token
     assert not CHECK.judge(_answer([5, 6, 7], rounds=0), same, [0.0] * 3, {1})[1]          # the drafter never ran
+
+
+def _scores(best, chosen):
+    server = object.__new__(CHECK.Server)
+    server.log = "server.log"
+    server.post = lambda body: {"meta_info": {"input_token_logprobs": [[c, t, None] for c, t in zip(chosen, (5, 6))],
+                                              "input_top_logprobs": [[[b, 9, None]] for b in best]}}
+    return server.gaps([1, 2], [5, 6])
+
+
+@pytest.mark.parametrize("bad", [None, float("nan"), float("-inf")])
+def test_a_score_that_is_not_finite_ends_the_check(bad):
+    """Whichever server's answer it is for: without its score there is nothing to compare."""
+    assert _scores([-0.5, -1.0], [-0.5, -1.25]) == [0.0, 0.25]
+    for best, chosen in (([-0.5, bad], [-0.5, -1.0]), ([-0.5, -1.0], [-0.5, bad])):
+        with pytest.raises(SystemExit, match="token 1 .* not finite"):
+            _scores(best, chosen)
+
+
+@pytest.mark.parametrize("option", ["--max-running-requests-cap", "--pp-max-micro-batch-size=1", "--max-running"])
+def test_an_option_that_limits_the_batch_is_refused(monkeypatch, capsys, option):
+    monkeypatch.setattr(sys, "argv", ["check.py", "--adapter", "a", "--", option, "1"])
+    with pytest.raises(SystemExit):
+        CHECK.main()
+    assert "would change what is compared" in capsys.readouterr().err

@@ -626,10 +626,10 @@ index 1e7f0e9..e0695f9 100644
      rejectable drafts: a first-decode-step request must keep its 1-token span
 diff --git a/tests/v1/spec_decode/test_jumpspec.py b/tests/v1/spec_decode/test_jumpspec.py
 new file mode 100644
-index 0000000..3d8c357
+index 0000000..de71d9c
 --- /dev/null
 +++ b/tests/v1/spec_decode/test_jumpspec.py
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,682 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""JumpSpec's adapter format, launch checks and refinement head, and end-to-end
@@ -646,7 +646,7 @@ index 0000000..3d8c357
 +from transformers import PreTrainedConfig, Qwen3_5Config, Qwen3Config
 +
 +from tests.config_utils import create_test_model_config, create_test_vllm_config
-+from tests.models.utils import check_logprobs_close
++from tests.models.utils import check_logprobs_shift
 +from vllm.config import (
 +    CacheConfig,
 +    CompilationConfig,
@@ -1047,13 +1047,25 @@ index 0000000..3d8c357
 +        actual = runner.generate_w_logprobs(prompts, params)
 +        acceptance_rate = compute_acceptance_rate(runner.llm.get_metrics())
 +
-+    # Verification runs several rows per step, so rounding may decide a near tie
-+    # differently.
-+    check_logprobs_close(
++    assert len(expected) == len(actual) == len(prompts)
++    for (ids, _, logprobs), (other_ids, _, other_logprobs) in zip(expected, actual):
++        assert len(ids) == len(logprobs) == params.max_tokens
++        assert len(other_ids) == len(other_logprobs) == params.max_tokens
++        # Verification runs several rows per step, so rounding may decide a near tie
++        # differently. The target must rate the other token almost as high.
++        for token, other, scores in zip(ids, other_ids, logprobs):
++            if token != other:
++                assert other in scores, f"{other} is not among the target's {scores}"
++                assert scores[token].logprob - scores[other].logprob < 0.5
++                break
++    check_logprobs_shift(
 +        outputs_0_lst=expected,
 +        outputs_1_lst=actual,
 +        name_0="target",
 +        name_1="jumpspec",
++        num_logprobs=2,
++        max_mean_shift=0.1,
++        max_shift=0.5,
 +    )
 +    assert 0 < acceptance_rate < 1
 +

@@ -23,7 +23,9 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" TOKENIZERS_PARALLELISM=false
 PY=${PY:-python3}
 
-has_checkpoint() { compgen -G "$1/ckpt-[0-9]*[0-9]/trainer.pt" > /dev/null; }
+has_checkpoint() {  # the names the trainer gives, not a copy beside them
+  compgen -G "$1/ckpt-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]/trainer.pt" > /dev/null
+}
 
 launch() {  # launch CONFIG OUT [trainer arguments]
   local config=$1 out=$2; shift 2

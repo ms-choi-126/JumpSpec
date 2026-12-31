@@ -58,3 +58,13 @@ def test_a_scale_that_is_not_finite_is_refused(tmp_path):
     with pytest.raises(ValueError, match="alpha"):
         export(tmp_path, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+def test_the_adapter_of_another_step_is_refused(tmp_path):
+    ck = tmp_path / "ckpt-00000004"
+    ck.mkdir()
+    save_adapters(make_model("scan"), ck / "adapters.pt", extra={"step": 2})
+    with pytest.raises(ValueError, match="step 2"):
+        export(ck, tmp_path / "out")
+    save_adapters(make_model("scan"), ck / "adapters.pt", extra={"step": 4})
+    export(ck, tmp_path / "out")

@@ -337,6 +337,7 @@ def generate(args: argparse.Namespace, engine=None) -> int:
                                                                  "data_parallel_size", "seed", "chunk_size",
                                                                  "train_max_length")},
                 "template_changed_rows": allow_changed}
+    content = hashlib.sha256()                           # of every byte the ledger counts
     if args.resume and not manifest_path.exists() and out_path.exists():    # neither: stopped before the first chunk
         raise SystemExit(f"--resume: no ledger {manifest_path.name} next to {out_path}; it cannot be continued "
                          "(move the output away to start this shard again)")
@@ -348,6 +349,14 @@ def generate(args: argparse.Namespace, engine=None) -> int:
         size0 = out_path.stat().st_size if out_path.exists() else 0
         if size0 < int(st0.get("bytes_written", 0)):
             raise SystemExit(f"{out_path} is shorter than the ledger's bytes_written")
+        if size0:
+            with out_path.open("rb") as fh:
+                left = int(st0["bytes_written"])
+                while left and (block := fh.read(min(left, 1 << 20))):
+                    content.update(block)
+                    left -= len(block)
+        if st0.get("output_sha256") not in (None, content.hexdigest()):         # None: an older generator
+            raise SystemExit(f"refusing to resume {out_path}: its content is not what its ledger describes")
         if (st0.get("status") == "complete" and st0.get("requests_done") == st0.get("requests_total")
                 and size0 == st0.get("bytes_written")):
             n_req, n_out = int(st0["requests_total"]), int(st0.get("turns_regenerated", 0))
@@ -393,9 +402,10 @@ def generate(args: argparse.Namespace, engine=None) -> int:
             "template_reference_mismatch": mismatch}
     if not state:
         write_manifest(manifest_path, {**base, "status": "in-progress", "rows_written": 0, "bytes_written": 0,
-                                       "requests_done": 0, "turns_regenerated": 0, "turns_truncated": 0,
+                                       "output_sha256": content.hexdigest(), "requests_done": 0,
+                                       "turns_regenerated": 0, "turns_truncated": 0,
                                        "turns_over_window": 0, "rejected": rejected})
-    with out_path.open("a", encoding="utf-8") as handle:
+    with out_path.open("ab") as handle:
         for start in range(done, len(requests), R["chunk_size"]):
             chunk = requests[start: start + R["chunk_size"]]
             outputs = engine.chat([m for _, _, m in chunk])
@@ -411,12 +421,14 @@ def generate(args: argparse.Namespace, engine=None) -> int:
                     prompt_ids = getattr(output, "prompt_token_ids", None) or ()
                     if len(prompt_ids) + len(out_ids) > R["train_max_length"]:
                         over_window += 1
-                content, error = split_answer(completion.text)
+                answer, error = split_answer(completion.text)
                 if error is not None:
                     rejected[error] = rejected.get(error, 0) + 1
                     continue
-                handle.write(json.dumps(make_row(rows[row_index], turn_index, prefix, content, row_index),
-                                        ensure_ascii=False) + "\n")
+                line = (json.dumps(make_row(rows[row_index], turn_index, prefix, answer, row_index),
+                                   ensure_ascii=False) + "\n").encode("utf-8")
+                handle.write(line)
+                content.update(line)
                 written += 1
                 regenerated += 1
             handle.flush()
@@ -424,6 +436,7 @@ def generate(args: argparse.Namespace, engine=None) -> int:
             done = start + len(chunk)
             write_manifest(manifest_path, {**base, "status": "complete" if done >= len(requests) else "in-progress",
                                            "rows_written": written, "bytes_written": os.fstat(handle.fileno()).st_size,
+                                           "output_sha256": content.hexdigest(),
                                            "requests_done": done, "turns_regenerated": regenerated,
                                            "turns_truncated": truncated, "turns_over_window": over_window,
                                            "rejected": rejected})

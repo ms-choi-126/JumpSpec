@@ -459,6 +459,8 @@ def extra_sources(paths: Sequence[str]) -> tuple[list[Source], list[str]]:
         size = path.stat().st_size
         if size != led.get("bytes_written"):
             fail.append(f"{path.name}: {size} bytes != ledger bytes_written {led.get('bytes_written')}")
+        elif led.get("output_sha256") not in (None, sha256_file(path)):         # None: an older generator
+            fail.append(f"{path.name}: its content is not what its ledger describes")
         fail += check_ledger(path.name, led)
         name = path.name[:-len(".jsonl")] if path.name.endswith(".jsonl") else path.name
         out.append(Source(str(path), name, 0, size, led, extra=True))
@@ -825,6 +827,9 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
             raise SystemExit("REFUSING: no kept row has an id of --heldout-ids")
     else:
         held_sids, quota = choose_heldout(sids, row_cat, cfg.heldout_rows, cfg.seed)
+        if cfg.heldout_rows > 0 and not held_sids:
+            raise SystemExit(f"REFUSING: no whole conversation fits --heldout-rows {cfg.heldout_rows} (rows per category: "
+                             f"{quota}): use a larger one")
     is_held = np.array([s in held_sids for s in sids], dtype=bool)
     held_idx, pool_idx = np.flatnonzero(is_held), np.flatnonzero(~is_held)
     if len(held_idx) and not any(n_anchors(rows[i][4], len(rows[i][5])) for i in held_idx):

@@ -599,13 +599,8 @@ def stop_request(path: Path) -> int:
     return STOP_AT_CKPT if text == "ckpt" else STOP_NOW
 
 
-def checkpoints(out: Path) -> list[Path]:
-    """The finished checkpoints of a run, oldest first: only names that save_checkpoint gives, not a copy beside them."""
-    return sorted(p for p in out.glob("ckpt-*") if re.fullmatch(r"ckpt-\d{8}", p.name) and (p / "trainer.pt").exists())
-
-
 def latest_ckpt(out: Path) -> Path | None:
-    c = checkpoints(out)
+    c = GUARD.checkpoints(out)
     return c[-1] if c else None
 
 
@@ -663,7 +658,7 @@ def prune_checkpoints(out: Path, cfg: dict) -> list[str]:
     if keep <= 0:
         return []
     protected = {f"ckpt-{s:08d}" for s in cfg["checkpoint_steps"]}
-    done = checkpoints(out)
+    done = GUARD.checkpoints(out)
     on = [p for p in done if not (p / GUARD.OFF_SCHEDULE).exists()]
     old = [p for p in on if p.name not in protected][:-keep] + [p for p in done if p not in on and on and p < on[-1]]
     import shutil
@@ -816,6 +811,9 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
             raise RuntimeError(f"batch plan {bplan.as_dict()} does not match world {world} and seqs_per_step {S}")
         out.mkdir(parents=True, exist_ok=True)
     shared_fs_probe(out, rank, on, device)
+    with rank_local("completing an interrupted rollback", on, device):      # before any rank looks for a checkpoint
+        if lead:
+            GUARD.finish(out)
     with rank_local("opening the log and finding the checkpoint", on, device):
         log = Log(out, lead)
         prior_run = log.holds_run()             # judged BEFORE this start writes anything
@@ -1157,8 +1155,7 @@ def roll_back(alarm: str, step: int, out: Path, cfg: dict, masters: Masters, opt
     err, moved = None, []
     if lead:
         try:
-            moved = GUARD.set_aside(out, at)
-            GUARD.save(out, rec)
+            moved = GUARD.go_back(out, rec, at)
         except Exception as e:                     # noqa: BLE001 - every rank ends with it
             err = e
     agree_ok(err, f"the rollback at step {step}", on, device)
