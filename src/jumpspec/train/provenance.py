@@ -118,15 +118,21 @@ def verify_corpus(cfg: dict, ids: bool = True) -> int:
     extra = sorted(p.name for p in train.glob("*.meta.npz") if p.name not in names)
     if extra:
         raise ValueError(f"{train} holds shards that the manifest does not list: {extra[:3]}")
+    want = man["splits"].get("heldout", {}).get("sha256")               # manifests of older builds have none
+    if want is not None:
+        held = Path(cfg["heldout_data"])
+        got = {p.name: _sha(p) for p in held.iterdir() if p.name.endswith((".ids.npy", ".meta.npz"))}
+        if got != want:
+            raise ValueError(f"{held} is not the held-out split of the manifest")
     return len(shards)
 
 
 def verify_run(config: Path, data: str | None = None) -> str:
-    """Hash the train shards of a run's config, or of the copy in ``data``, against the manifest the config was made with.
-    The manifest has no hash of the held-out split."""
+    """Hash the train shards and the held-out split of a run's config, or of the copy in ``data``, against the manifest
+    the config was made with."""
     cfg = json.loads(Path(config).read_text())
     if data:
-        cfg["train_data"] = str(Path(data) / "train")
+        cfg["train_data"], cfg["heldout_data"] = str(Path(data) / "train"), str(Path(data) / "heldout")
     if corpus_sha256(cfg) != cfg["corpus_manifest_sha256"]:
         raise ValueError(f"{manifest_path(cfg)} is not the manifest that {config} was made with")
     return f"{cfg['train_data']}: all {verify_corpus(cfg)} shards match the manifest"

@@ -12,6 +12,7 @@ import pytest
 
 from jumpspec.train import corpus600k as C
 from jumpspec.train import prepare_data as PD
+from jumpspec.train.provenance import verify_corpus
 from test_prepare import TOK, _ledger, _row, _write
 
 TARGETS = {"chat": 6, "stem": 4, "math": 3, "code": 3}
@@ -151,6 +152,19 @@ def test_shards_must_be_the_ones_of_the_manifest(tmp_path):
                                  for e in ("ids.npy", "meta.npz")])
     broken("unlisted", lambda d: (d / "manifest.json").write_text(
         json.dumps({**json.loads((d / "manifest.json").read_text()), "output_files": {}})))
+
+
+def test_heldout_must_be_the_one_of_the_manifest(tmp_path):
+    (tmp_path / "x").mkdir()
+    out = tmp_path / "out"
+    C.run(_pool(tmp_path / "x", heldout_rows=8), out, targets=TARGETS, total=12)
+    cfg = {"train_data": str(out / "train"), "heldout_data": str(out / "heldout")}
+    assert verify_corpus(cfg) == 1
+    with pytest.raises(ValueError, match="held-out"):
+        verify_corpus({**cfg, "heldout_data": cfg["train_data"]})
+    (out / "heldout/shard-00000.meta.npz").unlink()
+    with pytest.raises(ValueError, match="held-out"):
+        verify_corpus(cfg, ids=False)                   # also at every start of the trainer
 
 
 @pytest.mark.parametrize("shared", ["row_id", "source_id", "prompt"])

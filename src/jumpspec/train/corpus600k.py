@@ -326,6 +326,8 @@ def run(prepared, out, targets=None, total: int | None = None, shard_rows: int =
                                  CATEGORIES[int(c)] for c in sub["category"]).items())),
                              "shards": shards},
                    "heldout": {"copy_of": "prepared heldout",
+                               "sha256": {p.name: sha256_file(p) for p in sorted((part / "heldout").iterdir())
+                                          if p.name.endswith((".ids.npy", ".meta.npz"))},
                                "rows": pman.get("splits", {}).get("heldout", {}).get("rows")}},
         "sha256_row_id_sorted_by_row_index": hashlib.sha256(rid_blob).hexdigest(),
         "sha256_tsv_gz": sha256_file(part / "selection.tsv.gz"),
