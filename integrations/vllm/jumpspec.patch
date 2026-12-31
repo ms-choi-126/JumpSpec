@@ -2126,10 +2126,10 @@ new file mode 100644
 index 0000000..e69de29
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
 new file mode 100644
-index 0000000..d7abb86
+index 0000000..b51ad4e
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,179 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""On-disk format of a JumpSpec adapter.
@@ -2271,6 +2271,8 @@ index 0000000..d7abb86
 +                f"JumpSpec tensor {name} has shape {tuple(tensor.shape)}, "
 +                f"expected {shape}."
 +            )
++        if not torch.isfinite(tensor).all():
++            raise ValueError(f"JumpSpec tensor {name} has values that are not finite.")
 +        return tensor
 +
 +    hidden = config.hidden_size

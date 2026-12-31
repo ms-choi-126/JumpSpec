@@ -796,6 +796,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
     found = ENVIRONMENT.versions()
     if rank == 0 and device.type == "cuda" and (other := ENVIRONMENT.differences(found)):
         print(f"WARNING: {'; '.join(other)}", file=sys.stderr, flush=True)
+    if rank == 0 and cfg["gdn_mode"] != "scan":
+        print(f"WARNING: gdn_mode {cfg['gdn_mode']} cannot be exported: the servers need scan", file=sys.stderr, flush=True)
     S, block = cfg["seqs_per_step"], cfg["block"]
     lead = rank == 0
     with rank_local("the batch plan check and OUT", on, device):
@@ -807,7 +809,11 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         log = Log(out, lead)
         prior_run = log.holds_run()             # judged BEFORE this start writes anything
         src = latest_ckpt(out) if resume else (resume_from if resume_from is not None else continue_from)
-        if resume and src is None:
+        kept = GUARD.read(out) if cfg.get("guard") else None
+        again = GUARD.restart(out, kept, src) if latest_ckpt(out) is None and (resume or src is not None) else None
+        if again is not None and not (again[0] / "trainer.pt").exists():
+            raise FileNotFoundError(f"{out} has no checkpoint yet and goes on from {again[0]}, which is not there")
+        if resume and src is None and again is None:
             raise FileNotFoundError(f"--resume: no checkpoint under {out}")
     if resume_from is not None:
         refuse_everywhere(not (Path(resume_from) / "trainer.pt").exists(),
@@ -816,13 +822,20 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         refuse_everywhere(bool(fork), f"{out} already holds checkpoints; --resume-from {resume_from} would fork it: "
                                       f"use a new OUT (or --resume)", on, device, FileExistsError)
         resume = True                               # a plain resume (same config), from that checkpoint
+    if continue_from is not None:
+        refuse_everywhere(lead and latest_ckpt(out) is not None, f"{out} already holds checkpoints: use --resume", on,
+                          device, FileExistsError)
+    if again is not None:                           # stopped before its first checkpoint in OUT
+        src, resume = again[0], not again[1]
     guard = GUARD.Guard(cfg["guard"], cfg["grad_clip"]) if cfg.get("guard") else None
     with rank_local("reading the guard record", on, device):
-        guard_rec = GUARD.load(out, src) if guard is not None else {"lr_scale": 1.0, "rollbacks": []}
+        beside = GUARD.read(Path(src).parent) if guard is not None and src is not None else None
+        guard_rec = GUARD.fresh()
     # every rank must start the same run: same source, config, plan, stop settings (a per-node mismatch would leave
     # ranks in different collectives later)
     start_key = json.dumps({"resume": bool(resume), "src": str(src), "cfg": cfg, "stop_after": stop_after,
-                            "stop_file": stop_file is not None, "plan": bplan.as_dict(), "guard": guard_rec}, sort_keys=True, default=str)
+                            "stop_file": stop_file is not None, "plan": bplan.as_dict(), "guard": [kept, beside]},
+                           sort_keys=True, default=str)
     if not same_on_all_ranks(start_key, on, device):
         raise RuntimeError(f"the ranks disagree on the run to start (source {src}, config, --stop-after, --stop-file or "
                            f"batch plan differ between nodes): every node must get the same OUT, config and arguments")
@@ -869,13 +882,11 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         if src is not None:
             start, drv_state, hc_saved, saved_layout, guard_seen = load_trainer_state(
                 Path(src), cfg, masters, opt, data_rng, device, continuing=not resume, corpus_sha256=corpus_sha)
-            if guard is not None:                   # now that this start is accepted
-                if guard_seen is not None and not any((d / GUARD.FILE).exists() for d in (out, Path(src).parent)):
-                    guard_rec = guard_seen["record"]        # the checkpoint was copied without its guard.json
-                if Path(src).resolve().parent != out.resolve():
+            if guard is not None:
+                guard_rec = GUARD.record(out, src, start, kept, (guard_seen or {}).get("record"), beside,
+                                         again is not None)
+                if again is None and Path(src).resolve().parent != out.resolve():
                     guard_rec["start"] = GUARD.start_of(src, out, next_epoch=not resume)
-                if lead:                            # a resume reads only OUT
-                    GUARD.save(out, guard_rec)
         elif lead:
             if prior_run:
                 if any(out.glob("*ckpt-*[0-9]")):
@@ -890,6 +901,12 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                 "trainable_parameters": int(sum(m.numel() for m in masters.tensors)),
                 "corpus_manifest_sha256": corpus_sha, "run": run_rec}, indent=1))
     if guard is not None:
+        done = [guard_rec["lr_scale"], *([r["alarm_step"], r["to_step"]] for r in guard_rec["rollbacks"])]
+        if not same_on_all_ranks(json.dumps(done), on, device):
+            raise RuntimeError(f"{src}: the ranks read different guard records")
+        with rank_local("writing the guard record", on, device):    # only now: no rank reads it any more
+            if lead and src is not None:
+                GUARD.save(out, guard_rec)
         if resume and guard_seen is not None:
             guard.restore(guard_seen)
         back = guard_rec["rollbacks"][-1] if guard_rec["rollbacks"] else {}
@@ -1121,7 +1138,9 @@ def roll_back(alarm: str, step: int, out: Path, cfg: dict, masters: Masters, opt
         raise RuntimeError(f"{ck}: the ranks loaded different states (data RNG or masters)")
     rec["lr_scale"] *= rule["lr_factor"]
     rec["rollbacks"].append({"alarm_step": step, "reason": alarm, "to_step": at, "lr_scale": rec["lr_scale"],
-                             **({"best": guard.best} if math.isfinite(guard.best) else {})})
+                             **({"best": guard.best} if math.isfinite(guard.best) else {}),
+                             **({"from": GUARD.start_of(ck, out, next_epoch=not own)}
+                                if ck.resolve().parent != out.resolve() else {})})
     guard.reset()
     err, moved = None, []
     if lead:

@@ -10,8 +10,9 @@ An alarm is one of (every rank sees the same all-reduced numbers, so every rank 
 On an alarm the trainer reloads the newest checkpoint at least 2 x ``window`` steps old (soon after a rollback, with
 nothing older: the same one again) with its weights, optimizer, data RNG and normalisers, multiplies every later lr by
 ``lr_factor`` and repeats the same steps of data. ``OUT/guard.json`` keeps the factor, the list of rollbacks and the
-checkpoint OUT was started from (a resume and the next epoch read it). Each checkpoint keeps a copy, and what the guard
-had seen. A run goes back only to checkpoints of its schedule, not to one that a stop request wrote. So a run that was
+checkpoint OUT was started from: a restart of OUT reads it. Each checkpoint keeps a copy, and what the guard had seen: a
+run that starts in a new OUT from a checkpoint reads that copy, so later rollbacks of the old run do not count. A run
+goes back only to checkpoints of its schedule, not to one that a stop request wrote. So a run that was
 stopped and resumed goes back to the same step as one that was never stopped.
 After ``max_rollbacks``, or with no checkpoint to go back to, the run ends with an error.
 """
@@ -80,12 +81,45 @@ class Guard:
         return None
 
 
-def load(out: Path, src: Path | None = None) -> dict:
-    """OUT's record, else the record beside the checkpoint this run starts from. A run from step 0 has a new one."""
-    for d in (Path(out), Path(src).parent) if src is not None else ():
-        if (d / FILE).exists():
-            return json.loads((d / FILE).read_text())
+def fresh() -> dict:
     return {"lr_scale": 1.0, "rollbacks": []}
+
+
+def read(folder: Path) -> dict | None:
+    f = Path(folder) / FILE
+    return json.loads(f.read_text()) if f.exists() else None
+
+
+def as_of(rec: dict, step: int) -> dict:
+    """``rec`` when the checkpoint at ``step`` beside it was written. A rollback renames every later checkpoint, so one
+    past ``to_step`` was written after that rollback and any other one before it."""
+    done = [r for r in rec["rollbacks"] if r["to_step"] < step]
+    return {"lr_scale": done[-1]["lr_scale"] if done else 1.0, "rollbacks": done}
+
+
+def _started_from(out: Path, kept: dict, src: Path) -> bool:
+    """Is OUT's record of a run that was started from ``src``? A record without a start is of an older version."""
+    start = kept.get("start")
+    return start is None or _source(out, start).resolve() == Path(src).resolve()
+
+
+def restart(out: Path, kept: dict | None, src: Path | None) -> tuple[Path, bool] | None:
+    """(checkpoint, does it end the epoch before) for a run that stopped before its first checkpoint in OUT: where its
+    last rollback went, else where it started. None when OUT holds no such run, or one from another checkpoint."""
+    if kept is None or (src is not None and not _started_from(out, kept, src)):
+        return None
+    at = (kept["rollbacks"][-1].get("from") if kept["rollbacks"] else None) or kept.get("start")
+    return (_source(out, at), at["next_epoch"]) if at else None
+
+
+def record(out: Path, src: Path, step: int, kept: dict | None, saved: dict | None, beside: dict | None,
+           restarted: bool) -> dict:
+    """The record a run goes on with from checkpoint ``src``: OUT's (``kept``) when it goes on with the run in OUT, else
+    the one in the checkpoint (``saved``). An older checkpoint has none: then the file beside it, as of that step."""
+    here = Path(src).resolve().parent == Path(out).resolve()
+    if kept is not None and (here or restarted or ("start" not in kept and saved is None)):
+        return kept
+    return saved or (as_of(beside, step) if beside is not None and not here else fresh())
 
 
 def save(out: Path, rec: dict) -> None:
@@ -128,7 +162,7 @@ def clean_ckpt(out: Path, step: int, window: int, rec: dict) -> tuple[Path | Non
                 break
             src = _source(d, start)
             d, limit = src.parent, min(limit, int(src.name[5:]))
-            start = json.loads((d / FILE).read_text()).get("start") if (d / FILE).exists() else None
+            start = (read(d) or {}).get("start")
     return before, False
 
 

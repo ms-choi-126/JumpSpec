@@ -35,3 +35,13 @@ def test_export(tmp_path):
     assert record["step"] == 7 and record["config"] == {"lr": 1.0}
     with pytest.raises(FileExistsError):
         export(tmp_path, tmp_path / "out")
+
+
+def test_a_value_that_is_not_finite_is_refused(tmp_path):
+    model = make_model("scan")
+    with torch.no_grad():
+        model.slot_embed[0, 0] = float("nan")
+    save_adapters(model, tmp_path / "adapters.pt")
+    with pytest.raises(ValueError, match="slot_embed"):
+        export(tmp_path, tmp_path / "out")
+    assert not (tmp_path / "out").exists()

@@ -306,3 +306,162 @@ def test_a_resumed_epoch_goes_back_to_the_one_before(tmp_path):
             G.Guard.see = real
     for x in out[1:]:
         assert out[0]["train"]["lr"] == x["train"]["lr"] and _same_weights(out[0], x)
+
+
+# with _high_from(7): an alarm at step 9, which goes back to step 2
+MOVED = dict(RULE, window=3, hits=3)
+
+
+def _events(out):
+    recs = [json.loads(x) for x in (out / "metrics.jsonl").read_text().splitlines()]
+    return [r["event"] for r in recs if r["event"] in ("guard_alarm", "rollback")]
+
+
+def test_a_checkpoint_of_an_older_version_resumes(tmp_path):
+    """Its guard state has no record. The file beside it may be missing, or tell of later rollbacks too."""
+    _data(tmp_path)
+    rule = dict(RULE, window=1, hits=1, loss_rise=1e9, gnorm_factor=1e9)
+    cfg = tiny_cfg(tmp_path, steps=8, ckpt_every=2, keep_last=9, guard=rule)
+    real, G.Guard.see = _alarm_at({5})                      # back to step 2, then steps 4 and 6 at the lower lr
+    try:
+        run(cfg, str(tmp_path / "a"), stop_after=6)
+    finally:
+        G.Guard.see = real
+    for ck in (tmp_path / "a").glob("ckpt-*"):
+        state = torch.load(ck / "trainer.pt", weights_only=False)
+        del state["guard"]["record"]
+        torch.save(state, ck / "trainer.pt")
+    base = [r["lr"] for r in map(json.loads, (tmp_path / "a/metrics.jsonl").read_text().splitlines())
+            if r["event"] == "train"][2]                    # step 3 before the rollback
+    x = run(cfg, str(tmp_path / "x"), resume_from=tmp_path / "a/ckpt-00000002", stop_after=3)
+    y = run(cfg, str(tmp_path / "y"), resume_from=tmp_path / "a/ckpt-00000004", stop_after=5)
+    assert x["train"]["lr"] == base and json.loads((tmp_path / "x/guard.json").read_text())["rollbacks"] == []
+    assert json.loads((tmp_path / "y/guard.json").read_text())["lr_scale"] == 0.7 and y["train"]["step"] == 5
+    (tmp_path / "a/guard.json").unlink()                    # a run without a rollback had none
+    run(cfg, str(tmp_path / "a"), resume=True, stop_after=7)
+    assert json.loads((tmp_path / "a/guard.json").read_text()) == {"lr_scale": 1.0, "rollbacks": []}
+
+
+def test_an_earlier_checkpoint_starts_without_later_rollbacks(tmp_path):
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=12, ckpt_every=2, keep_last=9, guard=MOVED)
+    real, G.Guard.see, n = _high_from(7)
+    try:
+        run(cfg, str(tmp_path / "a"), stop_after=9)
+    finally:
+        G.Guard.see = real
+    assert json.loads((tmp_path / "a/guard.json").read_text())["lr_scale"] == 0.7
+    ck = tmp_path / "a/ckpt-00000002"
+    shutil.copytree(ck, tmp_path / "copy" / ck.name)
+    b = run(cfg, str(tmp_path / "b"), resume_from=ck, stop_after=3)
+    c = run(cfg, str(tmp_path / "c"), resume_from=tmp_path / "copy" / ck.name, stop_after=3)
+    d = run(cfg, str(tmp_path / "d"), stop_after=3)
+    assert b["train"]["lr"] == c["train"]["lr"] == d["train"]["lr"]
+    assert _same_weights(b, d) and _same_weights(c, d)
+
+
+def _stopped_after_the_rollback(cfg, out, **kw):
+    from jumpspec.train import trainer as T
+
+    real = T.roll_back
+
+    def stop(*a, **k):
+        real(*a, **k)
+        raise KeyboardInterrupt
+    T.roll_back = stop
+    try:
+        run(cfg, out, **kw)
+        raise AssertionError("no rollback")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        T.roll_back = real
+
+
+def test_a_stop_right_after_a_rollback_to_another_folder(tmp_path):
+    """OUT has no checkpoint yet: --resume and the first command both go on from the rollback, and count it once."""
+    from jumpspec.train.trainer import latest_ckpt
+
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=12, ckpt_every=2, keep_last=9, guard=MOVED)
+    real, G.Guard.see, n = _high_from(7)
+    try:
+        run(cfg, str(tmp_path / "a"), stop_after=8)
+        src = latest_ckpt(tmp_path / "a")
+        b = run(cfg, str(tmp_path / "b"), resume_from=src, stop_after=9)
+        for name, kw in (("c", {"resume": True}), ("d", {"resume_from": src})):
+            n[0] = 8
+            _stopped_after_the_rollback(cfg, str(tmp_path / name), resume_from=src)
+            assert latest_ckpt(tmp_path / name) is None
+            x = run(cfg, str(tmp_path / name), stop_after=9, **kw)
+            assert x["train"]["lr"] == b["train"]["lr"] and _same_weights(b, x), name
+            recs = [json.loads((tmp_path / k / "guard.json").read_text()) for k in ("b", name)]
+            assert [(r["to_step"], r["lr_scale"]) for r in recs[1]["rollbacks"]] == [(2, 0.7)] and len(recs[0]["rollbacks"]) == 1
+            assert _events(tmp_path / name) == ["guard_alarm", "rollback"]
+    finally:
+        G.Guard.see = real
+
+
+def test_a_stop_right_after_a_rollback_to_the_epoch_before(tmp_path):
+    from jumpspec.train.trainer import epochs_config, latest_ckpt
+
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=6, ckpt_every=2, keep_last=9, guard=dict(RULE, loss_rise=1e9, gnorm_factor=1e9))
+    run(cfg, str(tmp_path / "epoch1"))
+    nxt, src = epochs_config(cfg, 6, epochs=3), latest_ckpt(tmp_path / "epoch1")
+    out = []
+    for name, kw in (("a", None), ("b", {"resume": True}), ("c", {"continue_from": src})):
+        real, G.Guard.see = _alarm_at({2})
+        try:
+            if kw is None:
+                out.append(run(nxt, str(tmp_path / name), continue_from=src, stop_after=9))
+            else:
+                _stopped_after_the_rollback(nxt, str(tmp_path / name), continue_from=src)
+                out.append(run(nxt, str(tmp_path / name), stop_after=9, **kw))
+        finally:
+            G.Guard.see = real
+        assert json.loads((tmp_path / name / "guard.json").read_text())["lr_scale"] == 0.7
+    for x in out[1:]:
+        assert out[0]["train"]["lr"] == x["train"]["lr"] and _same_weights(out[0], x)
+    try:
+        run(nxt, str(tmp_path / "a"), continue_from=src)
+        raise AssertionError("continued over a run")
+    except FileExistsError as e:
+        assert "--resume" in str(e), e
+
+
+def _late_rank(rank, world, port, cfg, out, kw, late):
+    """One rank finishes loading the checkpoint later than the other."""
+    import time
+
+    from jumpspec.train import trainer as T
+
+    real = T.load_trainer_state
+
+    def load(*a, **k):
+        got = real(*a, **k)
+        time.sleep(1.0 if rank == late else 0.0)
+        return got
+    T.load_trainer_state = load
+    gloo_worker_kw(rank, world, port, cfg, out, kw)
+
+
+def test_ranks_agree_on_the_record_of_a_copied_checkpoint(tmp_path):
+    from jumpspec.train.trainer import latest_ckpt
+
+    _data(tmp_path)
+    rule = dict(RULE, window=1, hits=1, loss_rise=1e9, gnorm_factor=1e9)
+    cfg = tiny_cfg(tmp_path, steps=8, ckpt_every=2, keep_last=9, guard=rule)
+    real, G.Guard.see = _alarm_at({5})
+    try:
+        run(cfg, str(tmp_path / "a"), stop_after=6)
+    finally:
+        G.Guard.see = real
+    ck = latest_ckpt(tmp_path / "a")
+    shutil.copytree(ck, tmp_path / "copy" / ck.name)        # without the guard.json beside it
+    for late in (0, 1):
+        out = tmp_path / f"w{late}"
+        mp.start_processes(_late_rank, args=(2, _port(), cfg, str(out), {"resume_from": tmp_path / "copy" / ck.name}, late),
+                           nprocs=2, start_method="spawn")
+        assert (out / "ckpt-00000008/trainer.pt").exists()  # written only when both ranks hold the same weights
+        assert json.loads((out / "guard.json").read_text())["lr_scale"] == 0.7

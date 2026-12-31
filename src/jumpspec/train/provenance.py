@@ -121,6 +121,17 @@ def verify_corpus(cfg: dict, ids: bool = True) -> int:
     return len(shards)
 
 
+def verify_run(config: Path, data: str | None = None) -> str:
+    """Hash the train shards of a run's config, or of the copy in ``data``, against the manifest the config was made with.
+    The manifest has no hash of the held-out split."""
+    cfg = json.loads(Path(config).read_text())
+    if data:
+        cfg["train_data"] = str(Path(data) / "train")
+    if corpus_sha256(cfg) != cfg["corpus_manifest_sha256"]:
+        raise ValueError(f"{manifest_path(cfg)} is not the manifest that {config} was made with")
+    return f"{cfg['train_data']}: all {verify_corpus(cfg)} shards match the manifest"
+
+
 def _git() -> str | None:
     try:
         r = subprocess.run(["git", "-C", str(REPO), "describe", "--always", "--dirty"], capture_output=True,

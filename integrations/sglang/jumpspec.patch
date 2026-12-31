@@ -164,10 +164,21 @@ index 3b6fe9d3..74f72f25 100644
  
  # Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
 diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
-index 02719218..63dd8b36 100644
+index 02719218..ae602cbc 100644
 --- a/python/sglang/srt/managers/req.py
 +++ b/python/sglang/srt/managers/req.py
-@@ -1366,9 +1366,16 @@ class Req(ReqDllmMixin):
+@@ -108,6 +108,10 @@ if TYPE_CHECKING:
+ 
+ logger = logging.getLogger(__name__)
+ 
++# Tokens decoded before a stop-regex window: at most 3 finish a cut UTF-8 character
++# and 4 hold the next one.
++STOP_REGEX_CONTEXT_TOKENS = 8
++
+ # Consecutive refused host load-backs, with no device state to fall back on,
+ # before a queued request matches from root and recomputes its prefix.
+ LOAD_BACK_REFUSAL_LIMIT = 3
+@@ -1366,9 +1370,16 @@ class Req(ReqDllmMixin):
          return None
  
      def _stop_window_max_len(self) -> int:
@@ -187,7 +198,60 @@ index 02719218..63dd8b36 100644
          )
  
      def _stop_window_tail_len(
-@@ -1496,7 +1503,8 @@ class Req(ReqDllmMixin):
+@@ -1460,25 +1471,42 @@ class Req(ReqDllmMixin):
+         tail_len = self._stop_window_tail_len(total_len, new_len, start_idx)
+         if tail_len <= 0:
+             return None
+-        start = total_len - tail_len
++        context_len = min(total_len - tail_len - start_idx, STOP_REGEX_CONTEXT_TOKENS)
++        start = total_len - tail_len - context_len
+         if start < prev_len:
+             token_window = list(self.output_ids[start:]) + accepted_list
+         else:
+             token_window = accepted_list[start - prev_len :]
+-        first_count = max(1, len(token_window) - new_len + 1)
++        first_count = max(context_len + 1, len(token_window) - new_len + 1)
+         for token_count in range(first_count, len(token_window) + 1):
+-            text = self.tokenizer.decode(token_window[:token_count])
+             accepted_count = (start + token_count) - prev_len
+-            if stop_strs and any(s in text for s in stop_strs):
+-                return accepted_count
+-            if stop_regex_strs:
+-                try:
+-                    if any(re.search(p, text) is not None for p in stop_regex_strs):
+-                        return accepted_count
+-                except (re.error, RecursionError):
++            if stop_strs:
++                text = self.tokenizer.decode(token_window[context_len:token_count])
++                if any(s in text for s in stop_strs):
+                     return accepted_count
++            try:
++                if stop_regex_strs and any(
++                    self._search_stop_regex(
++                        p, token_window[:token_count], is_cut=start > start_idx
++                    )
++                    for p in stop_regex_strs
++                ):
++                    return accepted_count
++            except (re.error, RecursionError):
++                return accepted_count
+         return None
+ 
++    def _search_stop_regex(
++        self, stop_regex: str, token_ids: List[int], *, is_cut: bool
++    ) -> Optional[Tuple[str, int]]:
++        """Return the matched text and the length of the text after it."""
++        text = self.tokenizer.decode(token_ids)
++        # Start past the first whole character (a cut one decodes to U+FFFD), so
++        # that ^ and \b see the text before a match.
++        start = len(text) - len(text.lstrip("\ufffd")) + 1 if is_cut else 0
++        match = re.compile(stop_regex).search(text, start)
++        return None if match is None else (match.group(0), len(text) - match.end())
++
+     def tail_str(self, new_accepted_len: int = 1) -> str:
+         # Check stop strings and stop regex patterns together
+         if (
+@@ -1496,7 +1524,8 @@ class Req(ReqDllmMixin):
          if not self.sampling_params.stop_strs:
              return False
  
@@ -197,7 +261,77 @@ index 02719218..63dd8b36 100644
  
          # Early return if tail_str is empty
          if not tail_str:
-@@ -1612,6 +1620,9 @@ class Req(ReqDllmMixin):
+@@ -1561,47 +1590,38 @@ class Req(ReqDllmMixin):
+         self,
+         new_accepted_len: int,
+         *,
+-        tail_str: str,
+         stop_str: Optional[str] = None,
+         stop_regex: Optional[str] = None,
+-        full_window_matched: bool = True,
+     ) -> Optional[Tuple[int, str, int]]:
+-        """Map a matched stop string/regex to (finished_len, matched_text, trim_suffix_len)."""
+-
+-        def find_match(text: str) -> Optional[Tuple[str, int]]:
+-            if stop_str is not None:
+-                pos = text.find(stop_str)
+-                if pos == -1:
+-                    return None
+-                return stop_str, len(text) - (pos + len(stop_str))
+-            match = re.search(stop_regex, text)
+-            if match is None:
+-                return None
+-            return match.group(0), len(text) - match.end()
+-
++        """Map the first stop string/regex match to (finished_len, matched_text, trim_suffix_len)."""
+         tail_len = self._stop_match_tail_len(new_accepted_len)
+         if tail_len <= 0:
+             return None
+-        start = len(self.output_ids) - tail_len
+-        token_window = self.output_ids[start:]
++        start_idx = self._stop_search_start_idx()
++        total_len = len(self.output_ids)
++        start = total_len - tail_len
++        context_start = max(start_idx, start - STOP_REGEX_CONTEXT_TOKENS)
++
++        def find_match(end: int) -> Optional[Tuple[str, int]]:
++            if stop_regex is not None:
++                return self._search_stop_regex(
++                    stop_regex,
++                    self.output_ids[context_start:end],
++                    is_cut=context_start > start_idx,
++                )
++            text = self.tokenizer.decode(self.output_ids[start:end])
++            pos = text.find(stop_str)
++            if pos == -1:
++                return None
++            return stop_str, len(text) - (pos + len(stop_str))
+ 
+         # Old prefixes were checked in the previous step.
+-        for token_count in range(
+-            max(1, len(token_window) - new_accepted_len + 1), len(token_window)
+-        ):
+-            hit = find_match(self.tokenizer.decode(token_window[:token_count]))
++        for end in range(max(start, total_len - new_accepted_len) + 1, total_len + 1):
++            hit = find_match(end)
+             if hit is not None:
+                 matched_text, suffix_len = hit
+-                return start + token_count, matched_text, suffix_len
+-
+-        if not full_window_matched:
+-            return None
+-        # The full tail window is already known to match by the caller.
+-        hit = find_match(tail_str)
+-        if hit is None:
+-            return None
+-        matched_text, suffix_len = hit
+-        return len(self.output_ids), matched_text, suffix_len
++                return end, matched_text, suffix_len
++        return None
+ 
+     def _check_str_based_finish(self, new_accepted_len: int = 1):
+         if (
+@@ -1612,20 +1632,25 @@ class Req(ReqDllmMixin):
              if not tail_str:
                  return False
  
@@ -207,7 +341,10 @@ index 02719218..63dd8b36 100644
              # Check stop strings
              if len(self.sampling_params.stop_strs) > 0:
                  for stop_str in self.sampling_params.stop_strs:
-@@ -1621,11 +1632,13 @@ class Req(ReqDllmMixin):
+                     if stop_str in tail_str:
+                         match = self._locate_str_stop_match(
+-                            new_accepted_len, tail_str=tail_str, stop_str=stop_str
++                            new_accepted_len, stop_str=stop_str
                          )
                          if match is not None:
                              finished_len, _, suffix_len = match
@@ -226,8 +363,38 @@ index 02719218..63dd8b36 100644
  
              # Check stop regex
              if len(self.sampling_params.stop_regex_strs) > 0:
-@@ -1670,13 +1683,19 @@ class Req(ReqDllmMixin):
-                         match = None
+@@ -1637,7 +1662,9 @@ class Req(ReqDllmMixin):
+                     # scheduler down over one malformed request. Fail that request
+                     # instead.
+                     try:
+-                        matched = re.search(stop_regex_str, tail_str)
++                        match = self._locate_str_stop_match(
++                            new_accepted_len, stop_regex=stop_regex_str
++                        )
+                     except (re.error, RecursionError) as e:
+                         logger.warning(
+                             "req %s: invalid stop_regex %r (%s); aborting the request",
+@@ -1651,32 +1678,21 @@ class Req(ReqDllmMixin):
+                             "BadRequestError",
+                         )
+                         break
+-                    if matched:
+-                        match = self._locate_str_stop_match(
+-                            new_accepted_len,
+-                            tail_str=tail_str,
+-                            stop_regex=stop_regex_str,
+-                        )
+-                    elif new_accepted_len > 1:
+-                        # An end-anchored pattern can match after a token
+-                        # accepted mid-step but not after the last one.
+-                        match = self._locate_str_stop_match(
+-                            new_accepted_len,
+-                            tail_str=tail_str,
+-                            stop_regex=stop_regex_str,
+-                            full_window_matched=False,
+-                        )
+-                    else:
+-                        match = None
                      if match is not None:
                          finished_len, matched_text, suffix_len = match
 -                        self.finished_reason = FINISHED_MATCHED_REGEX(
@@ -253,7 +420,7 @@ index 02719218..63dd8b36 100644
  
          return False
  
-@@ -1747,10 +1766,16 @@ class Req(ReqDllmMixin):
+@@ -1747,10 +1763,16 @@ class Req(ReqDllmMixin):
              self._cap_finished_len_at_max_new_tokens()
              return
  
@@ -315,10 +482,10 @@ index 4c3864b0..fac84f5e 100644
      )
 diff --git a/python/sglang/srt/speculative/jumpspec_checkpoint.py b/python/sglang/srt/speculative/jumpspec_checkpoint.py
 new file mode 100644
-index 00000000..04b61873
+index 00000000..3aa7a0aa
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_checkpoint.py
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,142 @@
 +"""On-disk format of a JumpSpec adapter.
 +
 +An adapter is a folder with ``jumpspec_config.json`` and ``model.safetensors``. It
@@ -423,6 +590,8 @@ index 00000000..04b61873
 +                f"JumpSpec tensor {name} has shape {tuple(tensor.shape)}, "
 +                f"expected {shape}."
 +            )
++        if not torch.isfinite(tensor).all():
++            raise ValueError(f"JumpSpec tensor {name} has values that are not finite.")
 +        return tensor
 +
 +    hidden = config.hidden_size
@@ -461,10 +630,10 @@ index 00000000..04b61873
 +    )
 diff --git a/python/sglang/srt/speculative/jumpspec_config.py b/python/sglang/srt/speculative/jumpspec_config.py
 new file mode 100644
-index 00000000..77304aad
+index 00000000..38ce6062
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_config.py
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,142 @@
 +"""Launch-time configuration of JumpSpec speculative decoding."""
 +
 +from __future__ import annotations
@@ -506,7 +675,8 @@ index 00000000..77304aad
 +        _declare_speculative_max_running_requests,
 +    )
 +
-+    config = load_jumpspec_config(resolve_jumpspec_path(cfg.jumpspec_adapter_path))
++    adapter_path = resolve_jumpspec_path(cfg.jumpspec_adapter_path)
++    config = load_jumpspec_config(adapter_path)
 +    text_config = model_config_of(server_args).hf_text_config
 +    target_shape = (text_config.num_hidden_layers, text_config.hidden_size)
 +    adapter_shape = (config.num_hidden_layers, config.hidden_size)
@@ -521,6 +691,8 @@ index 00000000..77304aad
 +    declare_resolution(
 +        server_args,
 +        "configure_jumpspec",
++        # A Hub repo can change: the worker loads the snapshot checked here.
++        jumpspec_adapter_path=adapter_path,
 +        speculative_num_steps=num_steps,
 +        speculative_eagle_topk=1,
 +        speculative_num_draft_tokens=num_steps + 1,
@@ -1185,10 +1357,10 @@ index 00000000..f450fc59
 +        return LogitsProcessorOutput(next_token_logits=None)
 diff --git a/python/sglang/srt/speculative/jumpspec_worker_v2.py b/python/sglang/srt/speculative/jumpspec_worker_v2.py
 new file mode 100644
-index 00000000..731e8172
+index 00000000..a51529d1
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_worker_v2.py
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,353 @@
 +"""JumpSpec worker: draft with the target's final layers, verify with EAGLE's chain verify.
 +
 +One decode round runs two target-shaped forwards over the same KV slots:
@@ -1232,10 +1404,7 @@ index 00000000..731e8172
 +    build_topk1_chain_buffers,
 +    run_eagle_verify,
 +)
-+from sglang.srt.speculative.jumpspec_checkpoint import (
-+    load_jumpspec_checkpoint,
-+    resolve_jumpspec_path,
-+)
++from sglang.srt.speculative.jumpspec_checkpoint import load_jumpspec_checkpoint
 +from sglang.srt.speculative.jumpspec_model import (
 +    JumpSpecDraftModel,
 +    StartStateCapture,
@@ -1279,9 +1448,7 @@ index 00000000..731e8172
 +        self.speculative_num_steps = spec.speculative_num_steps
 +        self.speculative_num_draft_tokens = spec.speculative_num_draft_tokens
 +
-+        checkpoint = load_jumpspec_checkpoint(
-+            resolve_jumpspec_path(spec.jumpspec_adapter_path)
-+        )
++        checkpoint = load_jumpspec_checkpoint(spec.jumpspec_adapter_path)
 +        config = checkpoint.config
 +        target = self.model_runner.model
 +        layers = target.model.layers
@@ -1785,3 +1952,18 @@ index ca7053ac..7891bcc4 100644
                      is_standalone=lambda: False,
                      is_eagle3=lambda: False,
                  ),
+diff --git a/test/registered/unit/session/test_attention_eviction.py b/test/registered/unit/session/test_attention_eviction.py
+index c1e319c9..3478b17a 100644
+--- a/test/registered/unit/session/test_attention_eviction.py
++++ b/test/registered/unit/session/test_attention_eviction.py
+@@ -374,6 +374,10 @@ def test_dflash_eviction_verify_accept_clamps_at_max_tokens_and_stop():
+     ra = Req("r-anchor", None, [0], sp_a, vocab_size=128)
+     ra.tokenizer = _dt(lambda ids: "".join(str(int(t)) for t in ids))
+     ra.output_ids = array("q", [1, 2])
++    # ^ is the start of the output, not of the searched window.
++    assert ra.find_str_stop_accepted_len([3, 4, 5]) is None
++    ra.sampling_params.stop_regex_strs = ["^123"]
++    ra.sampling_params.stop_regex_max_len = 3
+     assert ra.find_str_stop_accepted_len([3, 4, 5]) == 1
+     ra.output_ids.extend([3, 4, 5])
+     assert ra._check_str_based_finish(3) is True and ra.finished_len == 3

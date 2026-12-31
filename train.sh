@@ -6,7 +6,7 @@
 #   RUN=<output dir> bash train.sh epoch1                                               # then epoch2_3
 #   RUN=<output dir> bash train.sh epoch2_3
 #   RUN=<output dir> bash train.sh export                                               # RUN/adapter
-#   RUN=<output dir> bash train.sh verify             # hash the corpus again, for example after a copy to a new disk
+#   RUN=<output dir> bash train.sh verify             # hash the corpus again (with DATA: a copy of it in DATA)
 #
 # NPROC          GPUs per node (default: all visible ones). The number of GPUs must divide 32.
 # NNODES, NODE_RANK, RDZV_ENDPOINT   more than one node: run the same command on every node, RUN on a shared disk. Rank 0 prints the log.
@@ -51,8 +51,8 @@ case "$1" in
     "$PY" -m jumpspec.train.make_configs --target-snapshot "${SNAP:?}" --train-data "${DATA:?}/train" \
       --heldout-data "$DATA/heldout" --out-dir "$RUN/configs" ;;
   verify)
-    "$PY" -c 'import json, sys; from jumpspec.train.provenance import verify_corpus
-print("the corpus matches its manifest:", verify_corpus(json.load(open(sys.argv[1]))), "shards")' "$RUN/configs/epoch1.json" ;;
+    "$PY" -c 'import sys; from jumpspec.train.provenance import verify_run
+print(verify_run(sys.argv[1], sys.argv[2]))' "$RUN/configs/epoch1.json" "${DATA:-}" ;;
   smoke) launch "$RUN/configs/smoke.json" "$RUN/smoke" ;;
   epoch1) launch "$RUN/configs/epoch1.json" "$RUN/epoch1" ;;
   epoch2_3)

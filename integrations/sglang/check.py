@@ -43,7 +43,8 @@ PROMPTS = [
 # target's own tokens are not the best one when it scores them again.
 TIE = 1.5
 SHARE = 0.01
-ROLE = ("--speculative-algorithm", "--jumpspec-adapter-path", "--model-path", "--model", "--config")
+OWNED = ("--speculative-algorithm", "--jumpspec-adapter-path", "--model-path", "--model", "--config", "--revision",
+         "--tokenizer-path", "--host", "--port")
 
 
 class Server:
@@ -54,7 +55,7 @@ class Server:
         self.url, self.log = f"http://127.0.0.1:{port}", Path(args.logs) / f"{name}.log"
         spec = name == "jumpspec"
         self.role = {"model_path": args.model, "speculative_algorithm": "JUMPSPEC" if spec else None,
-                     "jumpspec_adapter_path": args.adapter if spec else None}
+                     "jumpspec_adapter_path": args.snapshot if spec else None}
         command = [sys.executable, "-m", "sglang.launch_server", "--model-path", args.model, "--host", "127.0.0.1",
                    "--port", str(port), "--dtype", "bfloat16", "--max-running-requests", "8", *extra, *args.server_args]
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpu)
@@ -190,20 +191,23 @@ def main():
     ap.add_argument("--logs", default="", help="folder for the server logs (default: a new temporary folder)")
     ap.add_argument("server_args", nargs="*", help="after --: more arguments for both servers")
     args = ap.parse_args()
-    if role := [a for a in args.server_args if a.split("=")[0] in ROLE]:
-        ap.error(f"{', '.join(role)} would change what is compared. Use --adapter and --model.")
+    # argparse takes a unique beginning of an option for the whole one
+    if owned := [a for a in args.server_args if a.startswith("--") and any(o.startswith(a.split("=")[0]) for o in OWNED)]:
+        ap.error(f"{', '.join(owned)} would change what is compared. Use --adapter and --model.")
     args.logs = args.logs or tempfile.mkdtemp(prefix="jumpspec-check-")
     os.makedirs(args.logs, exist_ok=True)
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    from sglang.srt.speculative.jumpspec_checkpoint import resolve_jumpspec_path
     from transformers import AutoTokenizer, GenerationConfig
+    args.snapshot = resolve_jumpspec_path(args.adapter)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     eos = GenerationConfig.from_pretrained(args.model).eos_token_id
     stops = {tokenizer.eos_token_id, *(eos if isinstance(eos, list) else [eos])}
     prompts = [list(tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=True, return_dict=False,
                                                   add_generation_prompt=True, enable_thinking=False)) for p in PROMPTS]
     print(f"logs: {args.logs}\n[1/2] {args.model} with {args.adapter}", flush=True)
-    with Server(args, "jumpspec", ["--speculative-algorithm", "JUMPSPEC", "--jumpspec-adapter-path", args.adapter]) as server:
+    with Server(args, "jumpspec", ["--speculative-algorithm", "JUMPSPEC", "--jumpspec-adapter-path", args.snapshot]) as server:
         js = run(server, prompts, args.tokens)
     print(f"[2/2] {args.model} alone", flush=True)
     with Server(args, "target", []) as server:
