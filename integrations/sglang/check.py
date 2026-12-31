@@ -5,7 +5,8 @@
 Starts one SGLang server after the other on one GPU, sends the same requests to both, and prints one of
     PASS_EXACT             every greedy answer is the same, token by token
     PASS_WITHIN_TOLERANCE  some differ, and every token is the target's best one or within TIE of it (see below)
-    UNDECIDED              the target alone is above the limits too, or no answer was long enough to use the drafter
+    UNDECIDED              JumpSpec is above a limit that the target alone is above too, by at most that limit more, or
+                           no answer was long enough to use the drafter
     FAIL
 and exits with 0, 0, 2 or 1.
 Every request must finish at its length or at its first stop token. The target alone then scores every token of every
@@ -97,7 +98,7 @@ class Server:
             try:
                 os.killpg(self.process.pid, sig)
                 self.process.wait(wait)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired):        # OSError: it has already ended
                 pass
         time.sleep(5)
 
@@ -130,12 +131,15 @@ class Server:
 def run(server, prompts, tokens):
     server.generate(prompts[0], 64)          # warm-up
     result = {"one": [server.generate(p, tokens) for p in prompts]}
-    with concurrent.futures.ThreadPoolExecutor(len(prompts)) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(len(prompts))
+    try:
         # different lengths, so that requests leave the batch at different times
         jobs = [pool.submit(server.generate, p, tokens // 2 + 32 * i) for i, p in enumerate(prompts)]
         result["batch"] = [j.result() for j in jobs]
         jobs = [pool.submit(server.generate, p, tokens // 2, 0.7) for p in prompts]
         result["sampled"] = [j.result() for j in jobs]
+    finally:                                 # after Ctrl-C, stop the server and do not wait for its answers
+        pool.shutdown(wait=False, cancel_futures=True)
     return result
 
 
@@ -167,7 +171,7 @@ def unfinished(answer, stops, spec=False):
 
 
 def judge(answer, reference, gaps, stops):
-    """(text for the table, is it right, largest gap). `gaps` come from the target alone."""
+    """(text for the table, is it complete, largest gap). `gaps` come from the target alone."""
     if problem := unfinished(answer, stops, spec=True):
         return f"BAD: {problem}", False, 0.0
     if not all(map(math.isfinite, gaps)):
@@ -175,7 +179,7 @@ def judge(answer, reference, gaps, stops):
     worst = max(gaps)
     if worst > TIE:
         at = next(i for i, g in enumerate(gaps) if g > TIE)
-        return f"WRONG at {at}", False, worst
+        return f"over the limit at {at}", True, worst
     if answer["ids"] == reference["ids"]:
         return "same", True, worst
     pairs = zip(answer["ids"], reference["ids"])
@@ -183,11 +187,18 @@ def judge(answer, reference, gaps, stops):
     return f"near tie at {at}", True, worst
 
 
+def compare(value, own, limit):
+    """Is JumpSpec's value right (0), wrong (1), or undecided (2) because the target's own is above the limit too?"""
+    if value <= limit:
+        return 0
+    return 2 if own > limit and value <= own + limit else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--adapter", required=True, help="adapter folder or Hugging Face repository")
     ap.add_argument("--model", default="Qwen/Qwen3.8-27B")
-    ap.add_argument("--gpu", default="0")
+    ap.add_argument("--gpu", default=os.environ.get("CUDA_VISIBLE_DEVICES") or "0", help="default: CUDA_VISIBLE_DEVICES, or 0")
     ap.add_argument("--tokens", type=int, default=512)
     ap.add_argument("--logs", default="", help="folder for the server logs (default: a new temporary folder)")
     ap.add_argument("server_args", nargs="*", help="after --: more arguments for both servers")
@@ -196,13 +207,25 @@ def main():
     if owned := [a for a in args.server_args if a.startswith("--") and any(o.startswith(a.split("=")[0]) for o in OWNED)]:
         ap.error(f"{', '.join(owned)} would change what is compared. Use --adapter and --model. "
                  f"The server takes 8 requests at once.")
+    if args.tokens < 64:
+        ap.error("--tokens must be at least 64")
+    if os.environ.get("SGLANG_USE_MODELSCOPE", "").lower() in ("1", "true") and not os.path.isdir(args.model):
+        ap.error("with SGLANG_USE_MODELSCOPE, give --model as a local folder")
     args.logs = args.logs or tempfile.mkdtemp(prefix="jumpspec-check-")
     os.makedirs(args.logs, exist_ok=True)
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:       # ignored under nohup
+        signal.signal(signal.SIGHUP, lambda *_: sys.exit(1))
+    direct = [os.environ.get("no_proxy") or os.environ.get("NO_PROXY"), "127.0.0.1"]        # never ask a proxy for the server
+    os.environ["no_proxy"] = os.environ["NO_PROXY"] = ",".join(filter(None, direct))
+    from huggingface_hub import snapshot_download
     from sglang.srt.speculative.jumpspec_checkpoint import resolve_jumpspec_path
     from transformers import AutoTokenizer, GenerationConfig
     args.snapshot = resolve_jumpspec_path(args.adapter)
+    if not os.path.isdir(args.model) and not any(a.startswith("--download-dir") for a in args.server_args):
+        # here, because a server has 30 minutes to start
+        snapshot_download(args.model, ignore_patterns=["*.bin", "*.pt", "*.pth", "*.gguf", "original/*"])
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     eos = GenerationConfig.from_pretrained(args.model).eos_token_id
     stops = {tokenizer.eos_token_id, *(eos if isinstance(eos, list) else [eos])}
@@ -243,18 +266,20 @@ def main():
     print(f"\ngreedy answers equal to the target's: {same} of {2 * len(prompts)}")
     print(f"largest gap to the target's best token: JumpSpec {worst:.3f}, the target's own answers {own:.3f} (limit {TIE})")
     print(f"tokens below the best one: JumpSpec {share['js']:.2%}, the target's own answers {share['ar']:.2%} (limit {SHARE:.0%})")
-    bad += share["js"] > SHARE
     rate = {name: sum(len(x["ids"]) for x in r["one"]) / max(sum(x["seconds"] for x in r["one"]), 1e-9)
             for name, r in (("target", ar), ("jumpspec", js))}
     rounds = sum(x["meta"].get("spec_verify_ct", 0) for x in js["one"])
+    limits = {compare(worst, own, TIE), compare(share["js"], share["ar"], SHARE)}
     ran = any(drafted(x) > 0 for kind in ("one", "batch") for x in js[kind])
     print(f"target alone {rate['target']:.0f} tokens/s, JumpSpec {rate['jumpspec']:.0f} tokens/s, "
           f"{rate['jumpspec'] / max(rate['target'], 1e-9):.2f}x, {per_round([t for x in js['one'] for t in x['ids']], rounds)} tokens per round")
-    if bad:
+    if ran and sum(len(x["ids"]) for x in js["one"]) < 1.2 * rounds:
+        print("note: almost no draft token was accepted. Check that the adapter is trained and made for this target.")
+    if bad or 1 in limits:
         print("FAIL")
         return 1
-    if own > TIE or share["ar"] > SHARE:
-        print("UNDECIDED: the target's own answers are above the limits too")
+    if 2 in limits:
+        print("UNDECIDED: the target's own answers are above the limit too")
         return 2
     if not ran:
         print("UNDECIDED: no greedy answer was long enough to use the drafter")

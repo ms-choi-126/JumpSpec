@@ -85,8 +85,8 @@ above, which come from our research engine with quantized draft weights.
 One command installs SGLang at commit `66c73aed` with our patch, serves the target with and without the adapter, and
 compares the greedy answers. It ends with `PASS_EXACT` if all are the same. Rounding in bfloat16 can also decide a near
 tie differently: `PASS_WITHIN_TOLERANCE` means that some answers differ, but the target itself scores each of their
-tokens as its best one or close to it. It needs git, [uv](https://docs.astral.sh/uv/) and the CUDA 13 toolkit. If your
-default toolkit is older, set `CUDA_HOME` to CUDA 13 for the check and for the server.
+tokens as its best one or close to it. It needs git, [uv](https://docs.astral.sh/uv/), a C++ compiler and the CUDA 13
+toolkit. If your default toolkit is older, set `CUDA_HOME` to CUDA 13 for the check and for the server.
 
 ```bash
 git clone https://github.com/ms-choi-126/JumpSpec.git

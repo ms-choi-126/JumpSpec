@@ -4,7 +4,8 @@
 #   bash integrations/sglang/check.sh --adapter RUN/adapter [--model Qwen/Qwen3.8-27B] [--gpu 0]
 #
 # SGLANG_DIR   where SGLang and its environment go (default: ./sglang-jumpspec-install). It must be a new folder or one
-#              this script made: nothing in any other folder is touched. Needs git, uv, the CUDA 13 toolkit and an NVIDIA GPU.
+#              this script made: nothing in any other folder is touched. Needs git, uv, a C++ compiler, the CUDA 13
+#              toolkit and an NVIDIA GPU.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BASE=66c73aedf5a377331a89a5c903868017a74d2094
@@ -21,6 +22,8 @@ NVCC=$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)
 CUDA=$("$NVCC" --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\..*/\1/p') || true
 [[ "${CUDA:-0}" -ge 13 ]] || die "SGLang needs the CUDA 13 toolkit. $NVCC is ${CUDA:+from CUDA }${CUDA:-missing}. Set CUDA_HOME to a CUDA 13 toolkit."
 
+command -v "${CXX:-c++}" > /dev/null || die "SGLang needs a C++ compiler (c++, or CXX)."
+
 if [[ -e "$DIR" && ! -f "$OWNER" ]]; then
   [[ -d "$DIR" && -z "$(ls -A "$DIR")" ]] || die "$DIR exists and was not made by this script. Set SGLANG_DIR to a new folder."
 fi
@@ -28,6 +31,8 @@ if [[ -f "$OWNER" && "$(head -n 1 "$OWNER")" != "$WANT" ]]; then
   die "$DIR holds another version of SGLang or of the patch. Set SGLANG_DIR to a new folder."
 fi
 mkdir -p "$DIR"
+DIR=$(cd "$DIR" && pwd)                 # SGLang runs ninja from another folder, so PATH needs the full path
+OWNER="$DIR/.jumpspec-install"
 [[ -f "$OWNER" ]] || echo "$WANT" > "$OWNER"
 if ! has patched; then                  # only ever runs in a folder this script made
   rm -rf "$DIR/src"                     # what an interrupted run left behind
