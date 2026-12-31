@@ -35,7 +35,8 @@ output distribution stays the same.
 4. **Draft.** The remaining layers run once with the adapter and draft the whole block in parallel. A small head then
    rescores the top candidates so that neighboring tokens fit together.
 
-Each draft layer reads the prefix from the target's own key–value cache.
+Attention layers read the prefix from the target's own key–value cache. On Qwen3.8-27B, recurrent layers read the state
+left by verification.
 
 ## Results
 
