@@ -162,7 +162,7 @@ The paper and its BibTeX entry will be added with the arXiv release.
 
 ## License
 
-Copyright © 2026 The JumpSpec authors. All rights reserved. The commands above describe the coming release and do not
+Copyright © 2026 FuriosaAI. All rights reserved. The commands above describe the coming release and do not
 grant permission to use the code. An open license will be announced with the release. Third-party code keeps its own
 license, see [LICENSE](LICENSE).
 
