@@ -62,7 +62,7 @@ def allocate(avail, targets, total):
         if not short:
             fl = {d: int(share[d]) for d in open_}
             left = remaining - sum(fl.values())
-            for d in sorted(open_, key=lambda d: share[d] - fl[d], reverse=True)[:left]:
+            for d in sorted(open_, key=lambda d: (fl[d] - share[d], d))[:left]:
                 fl[d] += 1
             alloc.update(fl)
             return alloc

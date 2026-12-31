@@ -20,6 +20,12 @@ def test_allocate_fills_from_the_other_domains():
     assert C.allocate(avail, C.TARGETS, 600_000) == {"code": 50_000, "math": 100_000, "chat": 262_500, "stem": 187_500}
 
 
+def test_allocate_breaks_ties_by_name():
+    """Not by the order of a set of strings, which changes with PYTHONHASHSEED."""
+    names = ["b", "d", "a", "c"]
+    assert C.allocate(dict.fromkeys(names, 9), dict.fromkeys(names, 1), 6) == {"a": 2, "b": 2, "c": 1, "d": 1}
+
+
 def _pool(tmp):
     long_text = " ".join(f"word{k}" for k in range(150))
     rows, cat_of = [], {}

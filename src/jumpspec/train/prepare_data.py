@@ -813,11 +813,16 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
         selection = f"uniform sample without replacement of {cfg.train_rows} rows (seed {cfg.seed})"
     else:
         train_idx, selection = pool_idx, "all kept rows outside heldout"
-    if not len(train_idx):
-        raise SystemExit(f"REFUSING: all {len(held_idx)} rows went to the held-out split: use more prompts or a smaller "
-                         f"--heldout-rows")
+    # Two conversations can start with the same prompt. The held-out one keeps it. Dropping rows after the shuffle leaves
+    # the order of the others as it was.
     train_idx = train_idx[rng.permutation(len(train_idx))]
     held_idx = held_idx[rng.permutation(len(held_idx))]
+    held_prompts = {rows[i][5][:rows[i][4]].tobytes() for i in held_idx}
+    unseen = np.array([rows[i][5][:rows[i][4]].tobytes() not in held_prompts for i in train_idx], dtype=bool)
+    shared, train_idx = int((~unseen).sum()), train_idx[unseen]
+    if not len(train_idx):
+        raise SystemExit(f"REFUSING: no rows are left to train on ({len(held_idx)} went to the held-out split and {shared} "
+                         f"more have one of its prompts): use more prompts or a smaller --heldout-rows")
     assert not (set(sids[train_idx].tolist()) & set(sids[held_idx].tolist())), "source_id in both splits"
 
     tmp = Path(str(out) + f".partial-{os.getpid()}")
@@ -878,7 +883,8 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
             "anchors": f"s with prompt_len - 1 <= s and s + {NS} + 1 < len; slot m at s + 1 + m predicts ids[s + 2 + m]",
         },
         "rules": {"max_len": cfg.max_len, "max_prompt": cfg.max_prompt, "ns": NS, "split_key": "source_id",
-                  "heldout_rows": int(len(held_idx)), "over_max_len": "dropped, never cut",
+                  "heldout_rows": int(len(held_idx)), "train_rows_dropped_for_a_heldout_prompt": shared,
+                  "over_max_len": "dropped, never cut",
                   "generation_cap": "responses that reached max_tokens 16384 were never written by the generator "
                                     "(finish_reason length; ledger turns_truncated)"},
         "sources": sources,

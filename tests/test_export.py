@@ -45,3 +45,13 @@ def test_a_value_that_is_not_finite_is_refused(tmp_path):
     with pytest.raises(ValueError, match="slot_embed"):
         export(tmp_path, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+def test_a_scale_that_is_not_finite_is_refused(tmp_path):
+    save_adapters(make_model("scan"), tmp_path / "adapters.pt")
+    state = torch.load(tmp_path / "adapters.pt", weights_only=True)
+    state["meta"]["alpha"] = float("inf")
+    torch.save(state, tmp_path / "adapters.pt")
+    with pytest.raises(ValueError, match="alpha"):
+        export(tmp_path, tmp_path / "out")
+    assert not (tmp_path / "out").exists()

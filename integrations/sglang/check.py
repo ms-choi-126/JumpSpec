@@ -44,7 +44,7 @@ PROMPTS = [
 TIE = 1.5
 SHARE = 0.01
 OWNED = ("--speculative-algorithm", "--jumpspec-adapter-path", "--model-path", "--model", "--config", "--revision",
-         "--tokenizer-path", "--host", "--port")
+         "--tokenizer-path", "--host", "--port", "--max-running-requests")
 
 
 class Server:
@@ -58,7 +58,8 @@ class Server:
                      "jumpspec_adapter_path": args.snapshot if spec else None}
         command = [sys.executable, "-m", "sglang.launch_server", "--model-path", args.model, "--host", "127.0.0.1",
                    "--port", str(port), "--dtype", "bfloat16", "--max-running-requests", "8", *extra, *args.server_args]
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpu)
+        # safe path: a folder named sglang where this is run must not be served instead of the installed one
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpu, PYTHONSAFEPATH="1")
         with open(self.log, "w") as f:
             self.process = subprocess.Popen(command, stdout=f, stderr=subprocess.STDOUT, env=env, start_new_session=True)
 
@@ -193,7 +194,8 @@ def main():
     args = ap.parse_args()
     # argparse takes a unique beginning of an option for the whole one
     if owned := [a for a in args.server_args if a.startswith("--") and any(o.startswith(a.split("=")[0]) for o in OWNED)]:
-        ap.error(f"{', '.join(owned)} would change what is compared. Use --adapter and --model.")
+        ap.error(f"{', '.join(owned)} would change what is compared. Use --adapter and --model. "
+                 f"The server takes 8 requests at once.")
     args.logs = args.logs or tempfile.mkdtemp(prefix="jumpspec-check-")
     os.makedirs(args.logs, exist_ok=True)
 
@@ -227,7 +229,7 @@ def main():
             worst = max(worst, gap)
         rounds = b["meta"].get("spec_verify_ct", 0)
         speed = (len(b["ids"]) * a["seconds"]) / max(len(a["ids"]) * b["seconds"], 1e-9)
-        print(f"{i + 1:>6}  alone: {texts[0]:<18} in a batch: {texts[1]:<18} {per_round(b['ids'], rounds):>9}  {speed:>7.2f}x")
+        print(f"{i + 1:>6}  alone: {texts[0]:<18} sent together: {texts[1]:<18} {per_round(b['ids'], rounds):>9}  {speed:>7.2f}x")
     for name, r, kinds in (("target alone", ar, ("one", "batch", "sampled")), ("JumpSpec, sampled", js, ("sampled",))):
         for kind in kinds:
             for i, x in enumerate(r[kind]):

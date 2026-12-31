@@ -465,3 +465,42 @@ def test_ranks_agree_on_the_record_of_a_copied_checkpoint(tmp_path):
                            nprocs=2, start_method="spawn")
         assert (out / "ckpt-00000008/trainer.pt").exists()  # written only when both ranks hold the same weights
         assert json.loads((out / "guard.json").read_text())["lr_scale"] == 0.7
+
+
+def test_the_next_epoch_does_not_go_back_past_its_start(tmp_path):
+    """epoch1 went back to a checkpoint in another folder and then finished. The next epoch stops before its first
+    checkpoint. Both ways to start it again begin at the end of epoch1, not at that old checkpoint."""
+    from jumpspec.train.trainer import epochs_config, latest_ckpt
+
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=10, ckpt_every=2, keep_last=9, guard=MOVED)
+    real, G.Guard.see, n = _high_from(7)
+    try:
+        run(cfg, str(tmp_path / "first"), stop_after=8)
+        run(cfg, str(tmp_path / "epoch1"), resume_from=latest_ckpt(tmp_path / "first"))
+    finally:
+        G.Guard.see = real
+    record = json.loads((tmp_path / "epoch1" / "guard.json").read_text())
+    assert record["lr_scale"] == 0.7 and record["rollbacks"][0]["from"]
+    nxt, src = epochs_config(cfg, 10, epochs=3), latest_ckpt(tmp_path / "epoch1")
+    whole = run(nxt, str(tmp_path / "whole"), continue_from=src, stop_after=11)
+    for name, kw in (("b", {"resume": True}), ("c", {"continue_from": src})):
+        _stopped_before_a_step(nxt, str(tmp_path / name), continue_from=src)
+        again = run(nxt, str(tmp_path / name), stop_after=11, **kw)
+        assert whole["train"]["lr"] == again["train"]["lr"] and _same_weights(whole, again)
+        assert json.loads((tmp_path / name / "guard.json").read_text())["lr_scale"] == 0.7
+
+
+def _stopped_before_a_step(cfg, out, **kw):
+    from jumpspec.train import trainer as T
+
+    def stop(*a, **k):
+        raise KeyboardInterrupt
+    real, T.set_lr = T.set_lr, stop
+    try:
+        run(cfg, out, **kw)
+        raise AssertionError("not stopped")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        T.set_lr = real

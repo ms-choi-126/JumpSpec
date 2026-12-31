@@ -158,6 +158,23 @@ def test_heldout_split_deterministic(tmp_path):
     assert d["rules"]["heldout_rows"] == 2 and c["splits"]["heldout"]["rows"] == 4
 
 
+def test_a_heldout_prompt_is_not_trained_on(tmp_path):
+    """Two conversations with one prompt: the train side loses it, and the other rows keep their order."""
+    path = _corpus(tmp_path)
+    plain = _build(tmp_path, "plain", heldout_ids={"u3"})
+    assert plain["rules"]["train_rows_dropped_for_a_heldout_prompt"] == 0
+    order = [r[0] for r in _load_split(tmp_path / "plain" / "train")]
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    k = next(i for i, r in enumerate(rows) if r["source_id"] == "u7")
+    rows[k] = _row("u7", "question 3", "answer number 7 " * 30)
+    _write(path, rows)
+    _ledger(path, len(rows))
+    man = _build(tmp_path, "shared", heldout_ids={"u3"})
+    assert man["rules"]["train_rows_dropped_for_a_heldout_prompt"] == 1
+    assert man["splits"]["heldout"]["rows"] == 1
+    assert [r[0] for r in _load_split(tmp_path / "shared" / "train")] == [x for x in order if x != "u7::turn1"]
+
+
 def test_choose_heldout_quotas():
     sids = np.array([f"s{i}" for i in range(100)], dtype=object)
     cats = np.array(["chat"] * 50 + ["math"] * 30 + ["code"] * 20, dtype=object)

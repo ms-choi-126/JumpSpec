@@ -49,6 +49,11 @@ be reviewed before the release. No license is granted.
      Their refinement heads adapt code from DSpine, Copyright (C) 2026 Tencent,
      under the same license. Those parts stay under that license. See
      THIRD_PARTY_NOTICES.md.
+     The license headers in the new JumpSpec files of these patches are written
+     for a later submission to those projects. They do not grant rights in the
+     Material before that submission.
+   - tests/data/qwen38_27b_37561816_config.json is part of Qwen3.8-27B, which is
+     licensed under the Apache License, Version 2.0.
 
    Product names, model names and logos belong to their owners.
 

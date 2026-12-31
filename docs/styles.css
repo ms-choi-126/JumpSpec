@@ -73,7 +73,7 @@ button { font: inherit; color: inherit; }
 /* sections */
 .section-head h2 { font-size: clamp(2rem, 4.2vw, 3.5rem); line-height: 1.06; letter-spacing: -.02em; }
 .section-lede { margin-top: 1rem; max-width: 46rem; color: var(--g600); font-size: 1.125rem; }
-.dark .section-lede { color: var(--g200); }
+.dark .section-lede, .dark .fig-cap { color: var(--g200); }
 .panel { background: var(--white); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.4rem 1.6rem; min-width: 0; }
 .section-head + .panel { margin-top: 2.5rem; }
 .panel-lede { margin-top: .4rem; color: var(--g600); font-size: 1rem; }
@@ -290,4 +290,5 @@ pre { margin: 0; padding: 1.2rem; font-family: var(--mono); font-size: .875rem; 
   .bar-tau, .bar-row > :nth-child(4) { display: none; }
   .result-controls .seg-btn { padding: .5rem .55rem; }
 }
+@media (max-width: 360px) { .result-controls .seg-btn { padding: .5rem .35rem; font-size: .8125rem; } }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .bar-fill { transition: none; } }

@@ -887,6 +887,7 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                                          again is not None)
                 if again is None and Path(src).resolve().parent != out.resolve():
                     guard_rec["start"] = GUARD.start_of(src, out, next_epoch=not resume)
+                    guard_rec["rollbacks"] = [{k: v for k, v in r.items() if k != "from"} for r in guard_rec["rollbacks"]]
         elif lead:
             if prior_run:
                 if any(out.glob("*ckpt-*[0-9]")):

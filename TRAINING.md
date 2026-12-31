@@ -55,8 +55,11 @@ bash train.sh export       # writes RUN/adapter
 ```
 
 Run the same command again after an interruption. It continues from the last checkpoint, saved every 250 steps, or from
-the start if there is none yet. To move a run, copy the whole `RUN` folder. `DATA=/new/DATA bash train.sh verify` hashes the
-training shards of a copied corpus, which a restart does only for the small files. The number of GPUs must divide 32, the batch size, and it may change between runs. `train.sh` lists the variables for more than one node.
+the start if there is none yet. To move a run, copy the whole `RUN` folder. The corpus stays at the path the run was
+configured with, so on another machine mount or link it there. `DATA=/new/DATA bash train.sh verify` hashes the training
+shards of a copy, which a restart does only for the small files. It checks the copy and does not make the run use it.
+The number of GPUs must divide 32, the batch size, and it may change between runs. `train.sh` lists the variables for
+more than one node.
 
 The settings are in `src/jumpspec/train/configs/qwen3.8-27b.json`. Each epoch follows one cosine cycle with a peak
 learning rate of 2e-4. If the loss or the gradient norm rises sharply, the trainer returns to an earlier checkpoint

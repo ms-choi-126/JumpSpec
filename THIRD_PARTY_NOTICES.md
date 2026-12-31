@@ -2,8 +2,9 @@
 
 ## DSpine training code in SpecForge
 
-`src/jumpspec/model/rlc.py` adapts the refinement head of DSpine (`specforge/modeling/draft/dspine.py`) from
-[SpecForge](https://github.com/sgl-project/SpecForge). Changes: the head runs once after the last draft layer, the
+`src/jumpspec/model/rlc.py` adapts the refinement head of DSpine (`specforge/modeling/draft/dspine.py`, last changed
+in commit `124937d` and since removed) from [SpecForge](https://github.com/sgl-project/SpecForge). So does
+`spec_decode/jumpspec/head.py` in `integrations/vllm/jumpspec.patch`. Changes: the head runs once after the last draft layer, the
 transfer codes are built from the target's own LM head, and the parts that JumpSpec does not use are removed.
 
 ```
@@ -52,3 +53,8 @@ The refinement head in `integrations/sglang/jumpspec.patch` (`speculative/jumpsp
 scoring from [DSpine](https://github.com/Tencent/DSpine), Copyright (C) 2026 Tencent, licensed under the Apache License,
 Version 2.0. Changes: the head runs once on the target's own final hidden states, and the token codes come from the
 target's LM head. The license text is in `src/jumpspec/model/fla/LICENSE-APACHE-2.0`.
+
+## Qwen3.8-27B configuration
+
+`tests/data/qwen38_27b_37561816_config.json` is the configuration file of [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B),
+licensed under the Apache License, Version 2.0.

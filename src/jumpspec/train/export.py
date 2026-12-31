@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -49,6 +50,9 @@ def export_state(state: dict, base_model: str = TARGET_REPO) -> tuple[dict, dict
     tensors["head.basis.check_codes"] = state["r_lc"]["check_codes"].to(torch.float32)
     if bad := [n for n, t in tensors.items() if not torch.isfinite(t).all()]:
         raise ValueError(f"tensors with values that are not finite: {bad[:4]}")
+    if meta["rank"] < 1 or meta["late_bonus_rank"] < 1 or not math.isfinite(meta["alpha"]):
+        raise ValueError(f"alpha {meta['alpha']} and the ranks {meta['rank']} and {meta['late_bonus_rank']} must be a "
+                         f"finite number and positive integers")
     config = {"format_version": FORMAT_VERSION, "base_model_name_or_path": base_model,
               "num_hidden_layers": meta["n_layers"], "hidden_size": params["slot_embed"].shape[1],
               "draft_start_layer": meta["L0"], "block_size": meta["block"], "lora_rank": meta["rank"],

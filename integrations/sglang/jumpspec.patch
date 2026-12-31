@@ -164,10 +164,18 @@ index 3b6fe9d3..74f72f25 100644
  
  # Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
 diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
-index 02719218..ae602cbc 100644
+index 02719218..8d100076 100644
 --- a/python/sglang/srt/managers/req.py
 +++ b/python/sglang/srt/managers/req.py
-@@ -108,6 +108,10 @@ if TYPE_CHECKING:
+@@ -29,6 +29,7 @@ from http import HTTPStatus
+ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
+ 
+ import numpy as np
++import regex
+ import torch
+ 
+ from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+@@ -108,6 +109,10 @@ if TYPE_CHECKING:
  
  logger = logging.getLogger(__name__)
  
@@ -178,7 +186,7 @@ index 02719218..ae602cbc 100644
  # Consecutive refused host load-backs, with no device state to fall back on,
  # before a queued request matches from root and recomputes its prefix.
  LOAD_BACK_REFUSAL_LIMIT = 3
-@@ -1366,9 +1370,16 @@ class Req(ReqDllmMixin):
+@@ -1366,9 +1371,16 @@ class Req(ReqDllmMixin):
          return None
  
      def _stop_window_max_len(self) -> int:
@@ -198,7 +206,7 @@ index 02719218..ae602cbc 100644
          )
  
      def _stop_window_tail_len(
-@@ -1460,25 +1471,42 @@ class Req(ReqDllmMixin):
+@@ -1460,25 +1472,45 @@ class Req(ReqDllmMixin):
          tail_len = self._stop_window_tail_len(total_len, new_len, start_idx)
          if tail_len <= 0:
              return None
@@ -216,60 +224,92 @@ index 02719218..ae602cbc 100644
              accepted_count = (start + token_count) - prev_len
 -            if stop_strs and any(s in text for s in stop_strs):
 -                return accepted_count
--            if stop_regex_strs:
--                try:
--                    if any(re.search(p, text) is not None for p in stop_regex_strs):
--                        return accepted_count
--                except (re.error, RecursionError):
 +            if stop_strs:
 +                text = self.tokenizer.decode(token_window[context_len:token_count])
++                text = text.rstrip("\ufffd")
 +                if any(s in text for s in stop_strs):
-                     return accepted_count
-+            try:
-+                if stop_regex_strs and any(
-+                    self._search_stop_regex(
-+                        p, token_window[:token_count], is_cut=start > start_idx
-+                    )
-+                    for p in stop_regex_strs
-+                ):
 +                    return accepted_count
-+            except (re.error, RecursionError):
-+                return accepted_count
+             if stop_regex_strs:
++                text, *span = self._decode_stop_regex_window(
++                    token_window[:token_count], is_cut=start > start_idx
++                )
+                 try:
+-                    if any(re.search(p, text) is not None for p in stop_regex_strs):
++                    if any(re.compile(p).search(text, *span) for p in stop_regex_strs):
+                         return accepted_count
+                 except (re.error, RecursionError):
+                     return accepted_count
          return None
  
-+    def _search_stop_regex(
-+        self, stop_regex: str, token_ids: List[int], *, is_cut: bool
-+    ) -> Optional[Tuple[str, int]]:
-+        """Return the matched text and the length of the text after it."""
++    def _decode_stop_regex_window(
++        self, token_ids: List[int], *, is_cut: bool
++    ) -> Tuple[str, int, int]:
++        """Return the text and the span to search: ^ and \\b see what is before it."""
 +        text = self.tokenizer.decode(token_ids)
-+        # Start past the first whole character (a cut one decodes to U+FFFD), so
-+        # that ^ and \b see the text before a match.
-+        start = len(text) - len(text.lstrip("\ufffd")) + 1 if is_cut else 0
-+        match = re.compile(stop_regex).search(text, start)
-+        return None if match is None else (match.group(0), len(text) - match.end())
++        # The first bytes of an unfinished character decode to U+FFFD.
++        end = len(text.rstrip("\ufffd"))
++        if not is_cut:
++            return text, 0, end
++        # Skip what is left of a cut character (at most 3 bytes, each decoded to
++        # U+FFFD) and one whole character.
++        head = text[:3]
++        return text, len(head) - len(head.lstrip("\ufffd")) + 1, end
 +
      def tail_str(self, new_accepted_len: int = 1) -> str:
          # Check stop strings and stop regex patterns together
          if (
-@@ -1496,7 +1524,8 @@ class Req(ReqDllmMixin):
+@@ -1490,9 +1522,12 @@ class Req(ReqDllmMixin):
+         tail_len = self._stop_match_tail_len(new_accepted_len)
+         if tail_len <= 0:
+             return ""
+-        return self.tokenizer.decode(self.output_ids[-tail_len:])
++        # The first bytes of an unfinished character decode to U+FFFD.
++        return self.tokenizer.decode(self.output_ids[-tail_len:]).rstrip("\ufffd")
+ 
+     def check_match_stop_str_prefix(self) -> bool:
++        if self.sampling_params.stop_regex_strs and self._ends_in_stop_regex_start():
++            return True
          if not self.sampling_params.stop_strs:
              return False
  
--        tail_str = self.tail_str()
-+        # The first bytes of an unfinished character decode to U+FFFD.
-+        tail_str = self.tail_str().rstrip("\ufffd")
+@@ -1518,6 +1553,25 @@ class Req(ReqDllmMixin):
  
-         # Early return if tail_str is empty
-         if not tail_str:
-@@ -1561,47 +1590,38 @@ class Req(ReqDllmMixin):
-         self,
-         new_accepted_len: int,
-         *,
+         return False
+ 
++    def _ends_in_stop_regex_start(self) -> bool:
++        """Could more tokens turn the end of the output into a stop regex match?"""
++        start_idx = self._stop_search_start_idx()
++        if start_idx is None:
++            return False
++        start = len(self.output_ids) - self._stop_match_tail_len(1)
++        context_start = max(start_idx, start - STOP_REGEX_CONTEXT_TOKENS)
++        text, *span = self._decode_stop_regex_window(
++            self.output_ids[context_start:], is_cut=context_start > start_idx
++        )
++        for stop_regex in self.sampling_params.stop_regex_strs:
++            try:
++                match = regex.compile(stop_regex).search(text, *span, partial=True)
++            except (regex.error, RecursionError):
++                continue
++            if match is not None and match.end() > match.start():
++                return True
++        return False
++
+     def get_stop_token_ids(self) -> frozenset[int]:
+         """Resolve and cache token-stop membership for finishing and min-length masking."""
+         if (
+@@ -1558,125 +1612,100 @@ class Req(ReqDllmMixin):
+         return False
+ 
+     def _locate_str_stop_match(
+-        self,
+-        new_accepted_len: int,
+-        *,
 -        tail_str: str,
-         stop_str: Optional[str] = None,
-         stop_regex: Optional[str] = None,
+-        stop_str: Optional[str] = None,
+-        stop_regex: Optional[str] = None,
 -        full_window_matched: bool = True,
-     ) -> Optional[Tuple[int, str, int]]:
+-    ) -> Optional[Tuple[int, str, int]]:
 -        """Map a matched stop string/regex to (finished_len, matched_text, trim_suffix_len)."""
 -
 -        def find_match(text: str) -> Optional[Tuple[str, int]]:
@@ -283,41 +323,32 @@ index 02719218..ae602cbc 100644
 -                return None
 -            return match.group(0), len(text) - match.end()
 -
-+        """Map the first stop string/regex match to (finished_len, matched_text, trim_suffix_len)."""
++        self, new_accepted_len: int, *, stop_str: str
++    ) -> Optional[Tuple[int, int]]:
++        """Map the first match of a stop string to (finished_len, trim_suffix_len)."""
          tail_len = self._stop_match_tail_len(new_accepted_len)
-         if tail_len <= 0:
-             return None
+-        if tail_len <= 0:
+-            return None
 -        start = len(self.output_ids) - tail_len
 -        token_window = self.output_ids[start:]
-+        start_idx = self._stop_search_start_idx()
+-
 +        total_len = len(self.output_ids)
 +        start = total_len - tail_len
-+        context_start = max(start_idx, start - STOP_REGEX_CONTEXT_TOKENS)
-+
-+        def find_match(end: int) -> Optional[Tuple[str, int]]:
-+            if stop_regex is not None:
-+                return self._search_stop_regex(
-+                    stop_regex,
-+                    self.output_ids[context_start:end],
-+                    is_cut=context_start > start_idx,
-+                )
-+            text = self.tokenizer.decode(self.output_ids[start:end])
-+            pos = text.find(stop_str)
-+            if pos == -1:
-+                return None
-+            return stop_str, len(text) - (pos + len(stop_str))
- 
          # Old prefixes were checked in the previous step.
 -        for token_count in range(
 -            max(1, len(token_window) - new_accepted_len + 1), len(token_window)
 -        ):
 -            hit = find_match(self.tokenizer.decode(token_window[:token_count]))
-+        for end in range(max(start, total_len - new_accepted_len) + 1, total_len + 1):
-+            hit = find_match(end)
-             if hit is not None:
-                 matched_text, suffix_len = hit
+-            if hit is not None:
+-                matched_text, suffix_len = hit
 -                return start + token_count, matched_text, suffix_len
--
++        for end in range(max(start, total_len - new_accepted_len) + 1, total_len + 1):
++            text = self.tokenizer.decode(self.output_ids[start:end])
++            pos = text.find(stop_str, 0, len(text.rstrip("\ufffd")))
++            if pos != -1:
++                return end, len(text) - (pos + len(stop_str))
++        return None
+ 
 -        if not full_window_matched:
 -            return None
 -        # The full tail window is already known to match by the caller.
@@ -326,13 +357,56 @@ index 02719218..ae602cbc 100644
 -            return None
 -        matched_text, suffix_len = hit
 -        return len(self.output_ids), matched_text, suffix_len
-+                return end, matched_text, suffix_len
++    def _locate_regex_stop_match(
++        self, new_accepted_len: int
++    ) -> Optional[Tuple[int, FINISHED_MATCHED_REGEX]]:
++        """Return finished_len and the reason for the first stop regex match."""
++        start_idx = self._stop_search_start_idx()
++        total_len = len(self.output_ids)
++        start = total_len - self._stop_match_tail_len(new_accepted_len)
++        context_start = max(start_idx, start - STOP_REGEX_CONTEXT_TOKENS)
++        for end in range(max(start, total_len - new_accepted_len) + 1, total_len + 1):
++            text, *span = self._decode_stop_regex_window(
++                self.output_ids[context_start:end], is_cut=context_start > start_idx
++            )
++            for stop_regex_str in self.sampling_params.stop_regex_strs:
++                # Seatbelt, not validation: patterns are checked at ingress
++                # (Python's `normalize`, or the rust server's stricter
++                # `stop_regex_bound`). This runs per decode step on the hot
++                # path, so an `re.error` escaping here would take the whole
++                # scheduler down over one malformed request. Fail that request
++                # instead.
++                try:
++                    match = re.compile(stop_regex_str).search(text, *span)
++                except (re.error, RecursionError) as e:
++                    logger.warning(
++                        "req %s: invalid stop_regex %r (%s); aborting the request",
++                        self.rid,
++                        stop_regex_str,
++                        e,
++                    )
++                    self.finished_reason = FINISH_ABORT(
++                        f"invalid stop_regex {stop_regex_str!r}: {e}",
++                        HTTPStatus.BAD_REQUEST,
++                        "BadRequestError",
++                    )
++                    return None
++                if match is not None:
++                    return end, FINISHED_MATCHED_REGEX(
++                        matched=stop_regex_str,
++                        matched_text=match.group(0),
++                        trim_suffix_len=len(text) - match.end(),
++                    )
 +        return None
  
      def _check_str_based_finish(self, new_accepted_len: int = 1):
          if (
-@@ -1612,20 +1632,25 @@ class Req(ReqDllmMixin):
-             if not tail_str:
+             len(self.sampling_params.stop_strs) > 0
+             or len(self.sampling_params.stop_regex_strs) > 0
+         ):
+-            tail_str = self.tail_str(new_accepted_len)
+-            if not tail_str:
++            if self._stop_match_tail_len(new_accepted_len) <= 0:
                  return False
  
 +            # An accepted run can hold several stops; the first one ends it.
@@ -340,6 +414,7 @@ index 02719218..ae602cbc 100644
 +
              # Check stop strings
              if len(self.sampling_params.stop_strs) > 0:
++                tail_str = self.tail_str(new_accepted_len)
                  for stop_str in self.sampling_params.stop_strs:
                      if stop_str in tail_str:
                          match = self._locate_str_stop_match(
@@ -347,12 +422,13 @@ index 02719218..ae602cbc 100644
 +                            new_accepted_len, stop_str=stop_str
                          )
                          if match is not None:
-                             finished_len, _, suffix_len = match
+-                            finished_len, _, suffix_len = match
 -                            self.finished_reason = FINISH_MATCHED_STR(
 -                                matched=stop_str, trim_suffix_len=suffix_len
 -                            )
 -                            self.finished_len = finished_len
 -                            return True
++                            finished_len, suffix_len = match
 +                            if first is None or finished_len < first[0]:
 +                                first = (
 +                                    finished_len,
@@ -363,21 +439,28 @@ index 02719218..ae602cbc 100644
  
              # Check stop regex
              if len(self.sampling_params.stop_regex_strs) > 0:
-@@ -1637,7 +1662,9 @@ class Req(ReqDllmMixin):
-                     # scheduler down over one malformed request. Fail that request
-                     # instead.
-                     try:
+-                for stop_regex_str in self.sampling_params.stop_regex_strs:
+-                    # Seatbelt, not validation: patterns are checked at ingress
+-                    # (Python's `normalize`, or the rust server's stricter
+-                    # `stop_regex_bound`). This runs per decode step on the hot
+-                    # path, so an `re.error` escaping here would take the whole
+-                    # scheduler down over one malformed request. Fail that request
+-                    # instead.
+-                    try:
 -                        matched = re.search(stop_regex_str, tail_str)
-+                        match = self._locate_str_stop_match(
-+                            new_accepted_len, stop_regex=stop_regex_str
-+                        )
-                     except (re.error, RecursionError) as e:
-                         logger.warning(
-                             "req %s: invalid stop_regex %r (%s); aborting the request",
-@@ -1651,32 +1678,21 @@ class Req(ReqDllmMixin):
-                             "BadRequestError",
-                         )
-                         break
+-                    except (re.error, RecursionError) as e:
+-                        logger.warning(
+-                            "req %s: invalid stop_regex %r (%s); aborting the request",
+-                            self.rid,
+-                            stop_regex_str,
+-                            e,
+-                        )
+-                        self.finished_reason = FINISH_ABORT(
+-                            f"invalid stop_regex {stop_regex_str!r}: {e}",
+-                            HTTPStatus.BAD_REQUEST,
+-                            "BadRequestError",
+-                        )
+-                        break
 -                    if matched:
 -                        match = self._locate_str_stop_match(
 -                            new_accepted_len,
@@ -395,8 +478,8 @@ index 02719218..ae602cbc 100644
 -                        )
 -                    else:
 -                        match = None
-                     if match is not None:
-                         finished_len, matched_text, suffix_len = match
+-                    if match is not None:
+-                        finished_len, matched_text, suffix_len = match
 -                        self.finished_reason = FINISHED_MATCHED_REGEX(
 -                            matched=stop_regex_str,
 -                            matched_text=matched_text,
@@ -404,15 +487,9 @@ index 02719218..ae602cbc 100644
 -                        )
 -                        self.finished_len = finished_len
 -                        return True
-+                        if first is None or finished_len < first[0]:
-+                            first = (
-+                                finished_len,
-+                                FINISHED_MATCHED_REGEX(
-+                                    matched=stop_regex_str,
-+                                    matched_text=matched_text,
-+                                    trim_suffix_len=suffix_len,
-+                                ),
-+                            )
++                match = self._locate_regex_stop_match(new_accepted_len)
++                if match is not None and (first is None or match[0] < first[0]):
++                    first = match
 +
 +            if first is not None:
 +                self.finished_len, self.finished_reason = first
@@ -420,7 +497,7 @@ index 02719218..ae602cbc 100644
  
          return False
  
-@@ -1747,10 +1763,16 @@ class Req(ReqDllmMixin):
+@@ -1747,10 +1776,16 @@ class Req(ReqDllmMixin):
              self._cap_finished_len_at_max_new_tokens()
              return
  
@@ -482,10 +559,10 @@ index 4c3864b0..fac84f5e 100644
      )
 diff --git a/python/sglang/srt/speculative/jumpspec_checkpoint.py b/python/sglang/srt/speculative/jumpspec_checkpoint.py
 new file mode 100644
-index 00000000..3aa7a0aa
+index 00000000..b09b2074
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_checkpoint.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,165 @@
 +"""On-disk format of a JumpSpec adapter.
 +
 +An adapter is a folder with ``jumpspec_config.json`` and ``model.safetensors``. It
@@ -497,6 +574,7 @@ index 00000000..3aa7a0aa
 +from __future__ import annotations
 +
 +import json
++import math
 +import os
 +
 +import msgspec
@@ -547,11 +625,18 @@ index 00000000..3aa7a0aa
 +    head: dict[str, torch.Tensor]
 +
 +
-+def resolve_jumpspec_path(path: str) -> str:
++def resolve_jumpspec_path(
++    path: str, *, revision: str | None = None, cache_dir: str | None = None
++) -> str:
 +    if os.path.isdir(path):
 +        return path
 +    try:
-+        return snapshot_download(path, allow_patterns=[CONFIG_NAME, WEIGHTS_NAME])
++        return snapshot_download(
++            path,
++            revision=revision,
++            cache_dir=cache_dir,
++            allow_patterns=[CONFIG_NAME, WEIGHTS_NAME],
++        )
 +    except HFValidationError as error:
 +        raise ValueError(
 +            f"--jumpspec-adapter-path {path} is neither a folder nor a Hugging Face "
@@ -574,7 +659,21 @@ index 00000000..3aa7a0aa
 +        )
 +    if config.block_size < 1:
 +        raise ValueError(f"JumpSpec block_size {config.block_size} must be positive.")
++    if min(config.lora_rank, config.bonus_rank) < 1:
++        raise ValueError(
++            f"JumpSpec ranks {config.lora_rank} and {config.bonus_rank} must be "
++            "positive."
++        )
++    if not math.isfinite(config.lora_scale):
++        raise ValueError(f"JumpSpec lora_scale {config.lora_scale} is not finite.")
 +    return config
++
++
++def require_finite(name: str, tensor: torch.Tensor) -> torch.Tensor:
++    """A finite value in the file can overflow in the dtype of the target."""
++    if not torch.isfinite(tensor).all():
++        raise ValueError(f"JumpSpec tensor {name} is not finite in {tensor.dtype}.")
++    return tensor
 +
 +
 +def load_jumpspec_checkpoint(path: str) -> JumpSpecCheckpoint:
@@ -616,9 +715,10 @@ index 00000000..3aa7a0aa
 +        if not config.draft_start_layer <= layer_id < config.num_hidden_layers:
 +            raise ValueError(f"JumpSpec tensor {name} is outside the draft layers.")
 +        a, b = take(name), take(f"{prefix}.lora_b")
-+        if a.shape[0] != config.lora_rank or b.shape[1] != config.lora_rank:
++        if (a.ndim, b.ndim, a.shape[0], b.shape[-1]) != (2, 2, *[config.lora_rank] * 2):
 +            raise ValueError(
-+                f"JumpSpec factors {prefix} do not have rank {config.lora_rank}."
++                f"JumpSpec factors {prefix} have shapes {tuple(a.shape)} and "
++                f"{tuple(b.shape)}, expected matrices of rank {config.lora_rank}."
 +            )
 +        lora[(layer_id, module)] = LoRAFactors(a=a, b=b)
 +    if tensors:
@@ -630,10 +730,10 @@ index 00000000..3aa7a0aa
 +    )
 diff --git a/python/sglang/srt/speculative/jumpspec_config.py b/python/sglang/srt/speculative/jumpspec_config.py
 new file mode 100644
-index 00000000..38ce6062
+index 00000000..22d1b2a3
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_config.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,152 @@
 +"""Launch-time configuration of JumpSpec speculative decoding."""
 +
 +from __future__ import annotations
@@ -675,7 +775,11 @@ index 00000000..38ce6062
 +        _declare_speculative_max_running_requests,
 +    )
 +
-+    adapter_path = resolve_jumpspec_path(cfg.jumpspec_adapter_path)
++    adapter_path = resolve_jumpspec_path(
++        cfg.jumpspec_adapter_path,
++        revision=cfg.speculative_draft_model_revision,
++        cache_dir=cfg.download_dir,
++    )
 +    config = load_jumpspec_config(adapter_path)
 +    text_config = model_config_of(server_args).hf_text_config
 +    target_shape = (text_config.num_hidden_layers, text_config.hidden_size)
@@ -743,6 +847,12 @@ index 00000000..38ce6062
 +        )
 +    unsupported = {
 +        "--speculative-draft-model-path": cfg.speculative_draft_model_path is not None,
++        "--speculative-draft-load-format": cfg.speculative_draft_load_format
++        is not None,
++        "--speculative-draft-model-quantization": cfg.speculative_draft_model_quantization
++        is not None,
++        "--speculative-draft-attention-backend": cfg.speculative_draft_attention_backend
++        is not None,
 +        "--speculative-eagle-topk > 1": cfg.speculative_eagle_topk not in (None, 1),
 +        "--speculative-adaptive": cfg.speculative_adaptive,
 +        "--speculative-use-rejection-sampling": cfg.speculative_use_rejection_sampling,
@@ -778,10 +888,10 @@ index 00000000..38ce6062
 +        raise ValueError(f"JUMPSPEC does not support {', '.join(rejected)}.")
 diff --git a/python/sglang/srt/speculative/jumpspec_head.py b/python/sglang/srt/speculative/jumpspec_head.py
 new file mode 100644
-index 00000000..4f6b06b6
+index 00000000..325761e1
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_head.py
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,200 @@
 +# Copyright 2026 SGLang Team
 +# Licensed under the Apache License, Version 2.0.
 +# The gated transition and its scoring are adapted from Tencent/DSpine (Apache-2.0).
@@ -801,7 +911,10 @@ index 00000000..4f6b06b6
 +import torch.nn.functional as F
 +from torch import nn
 +
-+from sglang.srt.speculative.jumpspec_checkpoint import JumpSpecHeadConfig
++from sglang.srt.speculative.jumpspec_checkpoint import (
++    JumpSpecHeadConfig,
++    require_finite,
++)
 +
 +_CODE_CHUNK = 8192
 +
@@ -886,7 +999,10 @@ index 00000000..4f6b06b6
 +        for name in shapes:
 +            self.register_buffer(
 +                name,
-+                state[name].to(device=lm_head.device, dtype=lm_head.dtype),
++                require_finite(
++                    f"head.{name}",
++                    state[name].to(device=lm_head.device, dtype=lm_head.dtype),
++                ),
 +                persistent=False,
 +            )
 +        self._basis = basis = {
@@ -978,10 +1094,10 @@ index 00000000..4f6b06b6
 +    return torch.cat(tokens, dim=1)
 diff --git a/python/sglang/srt/speculative/jumpspec_model.py b/python/sglang/srt/speculative/jumpspec_model.py
 new file mode 100644
-index 00000000..f450fc59
+index 00000000..4ee03955
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_model.py
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,386 @@
 +"""The JumpSpec draft pass: the target's final layers, started from its own state.
 +
 +``StartStateCapture`` keeps the residual stream entering layer L of every row the
@@ -1004,7 +1120,11 @@ index 00000000..f450fc59
 +from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 +from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 +from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-+from sglang.srt.speculative.jumpspec_checkpoint import JumpSpecCheckpoint, LoRAFactors
++from sglang.srt.speculative.jumpspec_checkpoint import (
++    JumpSpecCheckpoint,
++    LoRAFactors,
++    require_finite,
++)
 +from sglang.srt.speculative.jumpspec_head import JumpSpecHead
 +
 +ATTENTION_PROJECTIONS = (
@@ -1093,8 +1213,11 @@ index 00000000..f450fc59
 +                )
 +            self._factors.append(
 +                (
-+                    factors.a.to(device=device, dtype=dtype),
-+                    factors.b.to(device=device, dtype=dtype) * scale,
++                    require_finite("lora_a", factors.a.to(device=device, dtype=dtype)),
++                    require_finite(
++                        "lora_b * lora_scale",
++                        factors.b.to(device=device, dtype=dtype) * scale,
++                    ),
 +                )
 +            )
 +
@@ -1272,9 +1395,15 @@ index 00000000..f450fc59
 +            lm_head=self._lm_head,
 +            final_norm=self._final_norm,
 +        )
-+        self._slot_embed = checkpoint.slot_embed[: self._width].to(device, dtype)
-+        self._bonus_a = checkpoint.bonus.a.to(device, dtype)
-+        self._bonus_b = checkpoint.bonus.b.to(device, dtype)
++        self._slot_embed = require_finite(
++            "slot_embed", checkpoint.slot_embed[: self._width].to(device, dtype)
++        )
++        self._bonus_a = require_finite(
++            "bonus.lora_a", checkpoint.bonus.a.to(device, dtype)
++        )
++        self._bonus_b = require_finite(
++            "bonus.lora_b", checkpoint.bonus.b.to(device, dtype)
++        )
 +
 +    def allocate_buffers(self, max_batch_size: int) -> None:
 +        self._start_state = self._slot_embed.new_zeros(

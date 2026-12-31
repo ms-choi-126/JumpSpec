@@ -2126,10 +2126,10 @@ new file mode 100644
 index 0000000..e69de29
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
 new file mode 100644
-index 0000000..b51ad4e
+index 0000000..c587d07
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,195 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""On-disk format of a JumpSpec adapter.
@@ -2142,6 +2142,7 @@ index 0000000..b51ad4e
 +"""
 +
 +import json
++import math
 +import os
 +import re
 +from dataclasses import dataclass
@@ -2255,7 +2256,21 @@ index 0000000..b51ad4e
 +        )
 +    if config.block_size < 1:
 +        raise ValueError(f"JumpSpec block_size {config.block_size} must be positive.")
++    if min(config.lora_rank, config.bonus_rank) < 1:
++        raise ValueError(
++            f"JumpSpec ranks {config.lora_rank} and {config.bonus_rank} must be "
++            "positive."
++        )
++    if not math.isfinite(config.lora_scale):
++        raise ValueError(f"JumpSpec lora_scale {config.lora_scale} is not finite.")
 +    return config
++
++
++def require_finite(name: str, tensor: torch.Tensor) -> torch.Tensor:
++    """A finite value in the file can overflow in the dtype of the target."""
++    if not torch.isfinite(tensor).all():
++        raise ValueError(f"JumpSpec tensor {name} is not finite in {tensor.dtype}.")
++    return tensor
 +
 +
 +def load_jumpspec_checkpoint(path: str) -> JumpSpecCheckpoint:
@@ -2297,9 +2312,10 @@ index 0000000..b51ad4e
 +        if not config.draft_start_layer <= layer_id < config.num_hidden_layers:
 +            raise ValueError(f"JumpSpec tensor {name} is outside the draft layers.")
 +        a, b = take(name), take(f"{prefix}.lora_b")
-+        if a.shape[0] != config.lora_rank or b.shape[1] != config.lora_rank:
++        if (a.ndim, b.ndim, a.shape[0], b.shape[-1]) != (2, 2, *[config.lora_rank] * 2):
 +            raise ValueError(
-+                f"JumpSpec factors {prefix} do not have rank {config.lora_rank}."
++                f"JumpSpec factors {prefix} have shapes {tuple(a.shape)} and "
++                f"{tuple(b.shape)}, expected matrices of rank {config.lora_rank}."
 +            )
 +        lora[(layer_id, module)] = LoRAFactors(a=a, b=b)
 +    if tensors:
@@ -2569,10 +2585,10 @@ index 0000000..17bea76
 +        return [self.adapter_config.draft_start_layer]
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py
 new file mode 100644
-index 0000000..10ea0ac
+index 0000000..b7da1cf
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,139 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""The JumpSpec draft pass: the target's final layers, started from its own state."""
@@ -2586,7 +2602,10 @@ index 0000000..10ea0ac
 +from vllm.forward_context import get_forward_context
 +from vllm.model_executor.models.interfaces import get_eagle_decoder
 +from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-+from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import JumpSpecCheckpoint
++from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import (
++    JumpSpecCheckpoint,
++    require_finite,
++)
 +from vllm.v1.worker.gpu.spec_decode.jumpspec.lora import (
 +    build_draft_layer,
 +    is_gdn_layer,
@@ -2659,9 +2678,11 @@ index 0000000..10ea0ac
 +            "device": decoder.norm.weight.device,
 +            "dtype": decoder.norm.weight.dtype,
 +        }
-+        self.slot_embed = adapter.slot_embed[:num_draft_tokens].to(**like)
-+        self.bonus_lora_a = adapter.bonus.a.to(**like)
-+        self.bonus_lora_b = adapter.bonus.b.to(**like)
++        self.slot_embed = require_finite(
++            "slot_embed", adapter.slot_embed[:num_draft_tokens].to(**like)
++        )
++        self.bonus_lora_a = require_finite("bonus.lora_a", adapter.bonus.a.to(**like))
++        self.bonus_lora_b = require_finite("bonus.lora_b", adapter.bonus.b.to(**like))
 +
 +    def start_rows(self, h: torch.Tensor, bonus_ids: torch.Tensor) -> torch.Tensor:
 +        """The residual entering the first draft layer, [requests * K, H].
@@ -2709,10 +2730,10 @@ index 0000000..10ea0ac
 +                )
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py
 new file mode 100644
-index 0000000..6c533b3
+index 0000000..6f04186
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,209 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +#
@@ -2739,7 +2760,10 @@ index 0000000..6c533b3
 +import torch.nn as nn
 +import torch.nn.functional as F
 +
-+from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import JumpSpecHeadConfig
++from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import (
++    JumpSpecHeadConfig,
++    require_finite,
++)
 +
 +_CODE_CHUNK = 8192
 +# Largest difference between a recomputed token code and the adapter's, both float32.
@@ -2808,7 +2832,9 @@ index 0000000..6c533b3
 +            dtype = torch.float64 if name.startswith("basis.") else weight.dtype
 +            self.register_buffer(
 +                name.replace(".", "_"),
-+                state[name].to(device=weight.device, dtype=dtype),
++                require_finite(
++                    f"head.{name}", state[name].to(device=weight.device, dtype=dtype)
++                ),
 +                persistent=False,
 +            )
 +        self._check_target(state["basis.check_tokens"], state["basis.check_codes"])
@@ -2919,10 +2945,10 @@ index 0000000..6c533b3
 +        return candidates.gather(2, torch.stack(chain, dim=1)).squeeze(-1)
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py
 new file mode 100644
-index 0000000..2f00404
+index 0000000..bfe3d87
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,172 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""LoRA views of target decoder layers.
@@ -2942,6 +2968,7 @@ index 0000000..2f00404
 +from vllm.v1.worker.gpu.spec_decode.jumpspec.checkpoint import (
 +    JumpSpecCheckpoint,
 +    LoRAFactors,
++    require_finite,
 +)
 +
 +_FORWARD_HOOK_TABLES = (
@@ -2982,9 +3009,15 @@ index 0000000..2f00404
 +        object.__setattr__(self, "base", base)
 +        like = {"device": base.weight.device, "dtype": base.weight.dtype}
 +        self.ranks = [factors.a.shape[0] for factors, _ in parts]
-+        self.lora_a = torch.cat([factors.a for factors, _ in parts]).to(**like)
++        self.lora_a = require_finite(
++            "lora_a", torch.cat([factors.a for factors, _ in parts]).to(**like)
++        )
 +        self.lora_b = [
-+            (factors.b.to(torch.float32) * scale).to(**like) for factors, _ in parts
++            require_finite(
++                "lora_b * lora_scale",
++                (factors.b.to(torch.float32) * scale).to(**like),
++            )
++            for factors, _ in parts
 +        ]
 +
 +    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
