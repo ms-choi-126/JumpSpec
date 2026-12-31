@@ -209,6 +209,36 @@ def test_hc_fork_required():
             assert "decode rule" in str(e)
 
 
+@pytest.mark.parametrize("interrupted", [2, 4])
+def test_a_resume_runs_the_evaluation_that_was_interrupted(tmp_path, monkeypatch, interrupted):
+    """The checkpoint is saved before the evaluation, and after the last step no other step would evaluate."""
+    from jumpspec.train import trainer as T
+
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=4, ckpt_every=2, eval_every=2)
+
+    def evals(out):
+        records = [json.loads(line) for line in (tmp_path / out / "metrics.jsonl").read_text().splitlines()]
+        return [r for r in records if r["event"] == "eval"]
+
+    run(cfg, str(tmp_path / "whole"))
+    evaluate, seen = T.evaluate, []
+
+    def fails(*args):
+        seen.append(None)
+        if len(seen) == interrupted // 2:
+            raise RuntimeError("stopped in the evaluation")
+        return evaluate(*args)
+
+    monkeypatch.setattr(T, "evaluate", fails)
+    with pytest.raises(RuntimeError, match="stopped in the evaluation"):
+        run(cfg, str(tmp_path / "cut"))
+    monkeypatch.setattr(T, "evaluate", evaluate)
+    for _ in range(2):                              # the second resume has nothing left to do
+        run(cfg, str(tmp_path / "cut"), resume=True)
+        assert evals("cut") == evals("whole") and [r["step"] for r in evals("cut")] == [2, 4]
+
+
 def test_resume_reuses_the_saved_r_lc_basis(tmp_path):
     """Resume / continue rebuild R_LC from the checkpoint's basis (attach_from_checkpoint), never from the head."""
     import jumpspec.model.rlc as RLC

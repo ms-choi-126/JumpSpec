@@ -1907,10 +1907,10 @@ index 0e98bb3b..f25f3f5d 100644
  
 diff --git a/test/registered/spec/jumpspec/test_jumpspec.py b/test/registered/spec/jumpspec/test_jumpspec.py
 new file mode 100644
-index 00000000..ad8bf10c
+index 00000000..ff2a0680
 --- /dev/null
 +++ b/test/registered/spec/jumpspec/test_jumpspec.py
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,140 @@
 +"""End-to-end JumpSpec decoding with draft and verify CUDA graphs.
 +
 +Greedy output must match autoregressive decoding, and a sampled batch must keep its
@@ -1988,7 +1988,12 @@ index 00000000..ad8bf10c
 +            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
 +        )
 +        self.assertEqual(response.status_code, 200, response.text)
-+        return response.json()
++        results = response.json()
++        for result in results if isinstance(results, list) else [results]:
++            num_tokens = sampling_params["max_new_tokens"]
++            self.assertEqual(len(result["output_ids"]), num_tokens)
++            self.assertEqual(result["meta_info"]["completion_tokens"], num_tokens)
++        return results
 +
 +    def _greedy_tokens(self) -> list[list[int]]:
 +        # One request at a time, so both servers see the same prefill shapes.
@@ -2018,10 +2023,9 @@ index 00000000..ad8bf10c
 +        finally:
 +            terminate_and_kill_process_tree(process, wait_timeout=60)
 +
-+        num_tokens = sum(r["meta_info"]["completion_tokens"] for r in results)
++        self.assertEqual(len(results), len(PROMPTS))
 +        num_verifies = sum(r["meta_info"]["spec_verify_ct"] for r in results)
-+        self.assertEqual(num_tokens, MAX_NEW_TOKENS * len(PROMPTS))
-+        accept_length = num_tokens / num_verifies
++        accept_length = MAX_NEW_TOKENS * len(PROMPTS) / num_verifies
 +        print(f"JumpSpec {model} {extra_args} {accept_length=:.2f}")
 +        self.assertGreater(accept_length, MIN_ACCEPT_LENGTH)
 +

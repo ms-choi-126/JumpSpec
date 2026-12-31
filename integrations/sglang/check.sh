@@ -42,6 +42,7 @@ if ! has patched; then                  # only ever runs in a folder this script
   git -C "$DIR/src" apply "$HERE/jumpspec.patch"
   echo patched >> "$OWNER"
 fi
+git -C "$DIR/src" apply -R --check "$HERE/jumpspec.patch" 2> /dev/null || die "files in $DIR/src have changed since the patch was applied. Set SGLANG_DIR to a new folder."
 PYTHON="$DIR/.venv/bin/python"
 if ! has installed; then
   uv venv -q -p 3.12 --allow-existing "$DIR/.venv"

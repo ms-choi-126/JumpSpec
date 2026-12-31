@@ -8,8 +8,10 @@ U+FFFD and non-NFC dropped; heldout split by source_id):
 
 1. Exact-duplicate prompts (sha1 of the prompt token ids) and near-duplicate prompts are reduced to one row per
    cluster. Near duplicates: MinHash over prompt token 5-grams, 128 hashes (``np.random.RandomState(20261119)``
-   constants, modulus 2^31 - 1), LSH 32 bands x 4 rows; a pair in one bucket joins a cluster when the signatures agree
-   on >= 0.9 of the hashes. The kept row of a cluster has the smallest sha256(source_id).
+   constants, modulus 2^31 - 1), LSH 32 bands x 4 rows; a row joins the cluster of the first row of its bucket when the
+   two signatures agree on >= 0.9 of the hashes. Rows of a bucket are not compared with each other, so some near
+   duplicates stay. The kept row of a cluster has the smallest sha256(source_id). The held-out rows are not compared:
+   prepare_data keeps their conversations and exact prompts out of the training rows, not their near duplicates.
 2. Domain targets chat 210K, STEM 150K, math 120K, code 120K (code = Nemotron code + CodeAlpaca + the new code
    prompts), total 600K. A domain with fewer rows than its target gives all its rows; the shortfall goes to the other
    domains in proportion to their targets, repeated until no domain is short (largest-remainder rounding).
@@ -33,6 +35,7 @@ import gzip
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -72,14 +75,44 @@ def allocate(avail, targets, total):
             open_.discard(d)
 
 
-def train_shards(prepared) -> list[str]:
-    return sorted(glob.glob(os.path.join(str(prepared), "train", "shard-*.ids.npy")))
+def verify_prepared(prepared: Path, manifest: dict) -> None:
+    """The shards of both splits must be the files that prepare_data listed in its manifest, byte for byte."""
+    def shards(names):
+        return {n for n in names if n.startswith(("train/", "heldout/")) and n.endswith((".ids.npy", ".meta.npz"))}
+
+    listed = manifest.get("output_files", {})
+    want = shards(listed)
+    have = shards(p.relative_to(prepared).as_posix() for p in prepared.glob("*/*"))
+    if not want:
+        raise SystemExit(f"{prepared}/manifest.json lists no shards: run prepare_data again")
+    if want != have:
+        raise SystemExit(f"{prepared} does not hold the shards of its manifest: {sorted(want ^ have)[:3]}")
+    for name in sorted(want):
+        path = prepared / name
+        if path.stat().st_size != listed[name]["bytes"] or sha256_file(path) != listed[name]["sha256"]:
+            raise SystemExit(f"{path} differs from the manifest: it is damaged or from another run of prepare_data")
 
 
-def read_split(prepared) -> dict:
-    """Every train row of a prepared split, in row_index order: ids (views), prompt_len, category, row_id, ..."""
+def check_disjoint(train: dict, chosen: list[int], heldout: dict) -> None:
+    """No selected row may share its row_id, its conversation or its exact prompt with a held-out row."""
+    def keys(split, i):
+        return (("row_id", str(split["row_id"][i])), ("source_id", str(split["source_id"][i])),
+                ("prompt", np.asarray(split["ids"][i][: int(split["prompt_len"][i])], dtype=np.int32).tobytes()))
+
+    held = {key for i in range(len(heldout["ids"])) for key in keys(heldout, i)}
+    for i in chosen:
+        if shared := [name for name, value in keys(train, i) if (name, value) in held]:
+            raise SystemExit(f"train row {train['row_id'][i]} has the {shared[0]} of a held-out row")
+
+
+def split_shards(prepared, split: str = "train") -> list[str]:
+    return sorted(glob.glob(os.path.join(str(prepared), split, "shard-*.ids.npy")))
+
+
+def read_split(prepared, split: str = "train") -> dict:
+    """Every row of a prepared split, in row_index order: ids (views), prompt_len, category, row_id, ..."""
     cols = collections.defaultdict(list)
-    for sp in train_shards(prepared):
+    for sp in split_shards(prepared, split):
         ids = np.load(sp, mmap_mode="r")
         with np.load(sp.replace(".ids.npy", ".meta.npz")) as npz:
             z = {k: npz[k] for k in npz.files}
@@ -109,7 +142,7 @@ def select(prepared, targets=None, total: int | None = None,
     A = rng.randint(1, P - 1, size=NH, dtype=np.int64)
     B = rng.randint(0, P - 1, size=NH, dtype=np.int64)
     sid, rid, dom, phash, sig = [], [], [], [], []
-    for sp in train_shards(prepared):
+    for sp in split_shards(prepared):
         ids = np.load(sp, mmap_mode="r")
         npz = np.load(sp.replace(".ids.npy", ".meta.npz"), allow_pickle=True)
         z = {k: npz[k] for k in npz.files}
@@ -216,8 +249,11 @@ def run(prepared, out, targets=None, total: int | None = None, shard_rows: int =
     prepared, out = Path(prepared), Path(out)
     if out.exists():
         raise SystemExit(f"{out} exists; not overwriting")
+    if not (prepared / "heldout").is_dir():
+        raise SystemExit(f"{prepared}/heldout: the prepared split has no heldout directory (re-run prepare_data)")
     man_path = prepared / "manifest.json"
     pman = json.loads(man_path.read_text())
+    verify_prepared(prepared, pman)
     max_len = int(pman.get("rules", {}).get("max_len", MAX_LEN))
     excl_rec = None
     if isinstance(exclude_row_ids, (str, os.PathLike)):
@@ -232,6 +268,7 @@ def run(prepared, out, targets=None, total: int | None = None, shard_rows: int =
         raise SystemExit(f"REFUSED: only {counts['rows_out']:,} rows can be selected, below the floor {min_rows:,} "
                          "(--min-rows); nothing written")
     src = read_split(prepared)
+    check_disjoint(src, chosen, read_split(prepared, "heldout"))
     part = Path(f"{out}.partial-{os.getpid()}")
     (part / "train").mkdir(parents=True)
     np.save(part / "cluster_roots.npy", roots)
@@ -258,11 +295,7 @@ def run(prepared, out, targets=None, total: int | None = None, shard_rows: int =
         if (int(sub["prompt_len"][j]) != int(src["prompt_len"][i]) or str(sub["row_id"][j]) != str(src["row_id"][i])
                 or not np.array_equal(sub["ids"][j], src["ids"][i])):
             raise SystemExit(f"row {j} (source {i}) differs from the source")
-    held = prepared / "heldout"
-    if not held.is_dir():
-        raise SystemExit(f"{held}: the prepared split has no heldout directory (re-run prepare_data)")
-    import shutil
-    shutil.copytree(held, part / "heldout")              # a copy: the corpus directory can be moved on its own
+    shutil.copytree(prepared / "heldout", part / "heldout")              # a copy: the corpus directory can be moved on its own
     L = np.array([len(x) for x in sub["ids"]], dtype=np.int64)
     Pl = np.array(sub["prompt_len"], dtype=np.int64)
     rid_arr = np.array([str(x) for x in sub["row_id"]], dtype=object)
@@ -272,7 +305,8 @@ def run(prepared, out, targets=None, total: int | None = None, shard_rows: int =
         "script_sha256": sha256_file(__file__), "argv": sys.argv,
         "prepared_manifest_sha256": sha256_file(man_path),
         "rules": {"near_dup": f"MinHash prompt token 5-grams, {NH} hashes (RandomState({HASH_SEED})), LSH {BANDS} bands x "
-                              f"{ROWS_PER_BAND} rows, signature agreement >= {AGREE}; exact prompt duplicates joined; "
+                              f"{ROWS_PER_BAND} rows, signature agreement >= {AGREE} with the first row of a bucket; "
+                              "exact prompt duplicates joined; "
                               "keep min sha256(source_id)",
                   "targets": dict(TARGETS if targets is None else targets),
                   "short_domain": "all rows of a short domain; the shortfall shared by the others in proportion to "

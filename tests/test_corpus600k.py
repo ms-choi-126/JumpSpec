@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import json
+import shutil
 
 import numpy as np
+import pytest
 
 from jumpspec.train import corpus600k as C
 from jumpspec.train import prepare_data as PD
@@ -26,7 +29,7 @@ def test_allocate_breaks_ties_by_name():
     assert C.allocate(dict.fromkeys(names, 9), dict.fromkeys(names, 1), 6) == {"a": 2, "b": 2, "c": 1, "d": 1}
 
 
-def _pool(tmp):
+def _pool(tmp, heldout_rows=0):
     long_text = " ".join(f"word{k}" for k in range(150))
     rows, cat_of = [], {}
     for i in range(12):
@@ -50,7 +53,7 @@ def _pool(tmp):
     _ledger(path, len(rows))
     sources, fail = PD.extra_sources([str(path)])
     assert not fail, fail
-    PD.build(PD.BuildConfig(out=str(tmp / "prepared"), sources=sources, cat_of=cat_of, heldout_rows=0), TOK)
+    PD.build(PD.BuildConfig(out=str(tmp / "prepared"), sources=sources, cat_of=cat_of, heldout_rows=heldout_rows), TOK)
     return tmp / "prepared"
 
 
@@ -118,3 +121,45 @@ def test_near_duplicate_signature():
     assert (sp == far).mean() < 0.5
     short = C.signature(np.array([1, 2, 3]), A, B, "ab" * 20)
     assert (short == int("abababab", 16) % C.P).all()
+
+
+def test_shards_must_be_the_ones_of_the_manifest(tmp_path):
+    """A mix of two runs of prepare_data, or a damaged file, must not become a corpus."""
+    (tmp_path / "x").mkdir()
+    prepared, total = _pool(tmp_path / "x", heldout_rows=8), 12
+    C.run(prepared, tmp_path / "good", targets=TARGETS, total=total)
+
+    def broken(name, change):
+        copy = tmp_path / name
+        shutil.copytree(prepared, copy)
+        change(copy)
+        with pytest.raises(SystemExit, match="manifest"):
+            C.run(copy, tmp_path / f"{name}-out", targets=TARGETS, total=total)
+        assert not (tmp_path / f"{name}-out").exists()
+
+    def flip(path):
+        raw = bytearray(path.read_bytes())
+        raw[-1] ^= 1
+        path.write_bytes(raw)
+
+    broken("extra", lambda d: [shutil.copy(d / f"train/shard-00000.{e}", d / f"train/shard-00001.{e}")
+                               for e in ("ids.npy", "meta.npz")])
+    broken("missing", lambda d: (d / "heldout/shard-00000.meta.npz").unlink())
+    broken("train", lambda d: flip(d / "train/shard-00000.ids.npy"))
+    broken("heldout", lambda d: flip(d / "heldout/shard-00000.ids.npy"))
+    broken("swapped", lambda d: [shutil.copy(d / f"train/shard-00000.{e}", d / f"heldout/shard-00000.{e}")
+                                 for e in ("ids.npy", "meta.npz")])
+    broken("unlisted", lambda d: (d / "manifest.json").write_text(
+        json.dumps({**json.loads((d / "manifest.json").read_text()), "output_files": {}})))
+
+
+@pytest.mark.parametrize("shared", ["row_id", "source_id", "prompt"])
+def test_no_row_of_both_splits(shared):
+    train = {"row_id": ["a", "b"], "source_id": ["A", "B"], "prompt_len": [2, 2],
+             "ids": [np.array([1, 2, 3]), np.array([4, 5, 6])]}
+    held = {"row_id": ["c"], "source_id": ["C"], "prompt_len": [2], "ids": [np.array([7, 8, 3])]}
+    C.check_disjoint(train, [0, 1], held)
+    held["ids" if shared == "prompt" else shared] = [np.array([4, 5, 9])] if shared == "prompt" else [train[shared][1]]
+    C.check_disjoint(train, [0], held)              # only the selected rows count
+    with pytest.raises(SystemExit, match=f"b has the {shared}"):
+        C.check_disjoint(train, [0, 1], held)

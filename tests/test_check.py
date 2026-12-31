@@ -49,9 +49,41 @@ def test_a_score_that_is_not_finite_ends_the_check(bad):
             _scores(best, chosen)
 
 
-@pytest.mark.parametrize("option", ["--max-running-requests-cap", "--pp-max-micro-batch-size=1", "--max-running"])
-def test_an_option_that_limits_the_batch_is_refused(monkeypatch, capsys, option):
+@pytest.mark.parametrize("option", ["--max-running-requests-cap", "--pp-max-micro-batch-size=1", "--max-running",
+                                    "--speculative-draft-model-revision=v1", "--speculative-draft-model-rev"])
+def test_an_option_that_changes_the_comparison_is_refused(monkeypatch, capsys, option):
     monkeypatch.setattr(sys, "argv", ["check.py", "--adapter", "a", "--", option, "1"])
     with pytest.raises(SystemExit):
         CHECK.main()
     assert "would change what is compared" in capsys.readouterr().err
+
+
+def test_the_revision_picks_the_adapter_that_is_served(monkeypatch, tmp_path, capsys):
+    """Resolved once: both the comparison and the server get the folder of that revision."""
+    import types
+    asked = []
+
+    def resolve(path, *, revision=None):
+        asked.append((path, revision))
+        raise KeyboardInterrupt                     # before anything is downloaded
+
+    for name, attributes in {"huggingface_hub": {"snapshot_download": None},
+                             "sglang.srt.speculative.jumpspec_checkpoint": {"resolve_jumpspec_path": resolve},
+                             "transformers": {"AutoTokenizer": None, "GenerationConfig": None}}.items():
+        module = types.ModuleType(name)
+        vars(module).update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+    for name in ("sglang", "sglang.srt", "sglang.srt.speculative"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setattr(CHECK.signal, "signal", lambda *_: None)
+    for extra, revision in (([], None), (["--adapter-revision", "v1"], "v1")):
+        monkeypatch.setattr(sys, "argv", ["check.py", "--adapter", "org/adapter", "--logs", str(tmp_path / "logs"), *extra])
+        with pytest.raises(KeyboardInterrupt):
+            CHECK.main()
+        assert asked.pop() == ("org/adapter", revision)
+    monkeypatch.setattr(sys, "argv", ["check.py", "--adapter", str(tmp_path), "--adapter-revision", "v1"])
+    with pytest.raises(SystemExit):
+        CHECK.main()
+    assert "--adapter is a folder" in capsys.readouterr().err

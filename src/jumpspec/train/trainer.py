@@ -762,6 +762,18 @@ class Log:
                 return True
         return False
 
+    def has_eval(self, step: int) -> bool:
+        """Was the held-out evaluation of ``step`` logged after the last time the step was trained?"""
+        done = False
+        for line in self.path.read_text(encoding="utf-8").splitlines() if self.path.exists() else ():
+            try:
+                rec = json.loads(line)
+            except ValueError:                      # a line cut off by the interruption
+                continue
+            if rec.get("step") == step and rec.get("event") in ("train", "eval"):
+                done = rec["event"] == "eval"
+        return done
+
     def write(self, rec: dict) -> None:
         if self.lead:
             with open(self.path, "a", encoding="utf-8") as fh:
@@ -954,6 +966,20 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
     t_start = time.time()
     nsum = DRV.N_SUMS
     _PHASE["loop"] = True
+
+    def eval_due(at: int) -> bool:
+        return at % cfg["eval_every"] == 0 or at in cfg["checkpoint_steps"] or at == cfg["steps"]
+
+    def eval_and_log(at: int) -> None:
+        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):       # eval leaves RNG as is
+            log.write({**evaluate(model, cfg, heldout, eval_rows, rank, world, on, DRV.norm_used(drv_state),
+                                  DRV.norm_used(drv_state_hc)), "step": at})
+
+    if resume and start and eval_due(start) and Path(src).resolve().parent == out.resolve():
+        # stopped between the checkpoint and its evaluation: after the last step nothing else would run it
+        missing = torch.tensor([float(lead and not log.has_eval(start))], dtype=torch.float64, device=device)
+        if float(all_reduce(missing, on)):
+            eval_and_log(start)
     step = start
     while step < last:
         step += 1
@@ -1081,10 +1107,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                 except Exception as e:             # noqa: BLE001 - a full disk ends every rank, not rank 0 alone
                     err = e
             agree_ok(err, f"saving checkpoint {step}", on, device)      # also the barrier after the save
-        if step % cfg["eval_every"] == 0 or milestone or step == cfg["steps"]:
-            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):   # eval leaves RNG as is
-                log.write({**evaluate(model, cfg, heldout, eval_rows, rank, world, on, DRV.norm_used(drv_state),
-                                      DRV.norm_used(drv_state_hc)), "step": step})
+        if eval_due(step):
+            eval_and_log(step)
         if stop_file is not None and step < last:
             req = torch.tensor([stop_request(Path(stop_file)) if lead else 0], dtype=torch.float64, device=device)
             req = int(all_reduce(req, on, dist.ReduceOp.MAX if on else None))     # every rank stops at this step

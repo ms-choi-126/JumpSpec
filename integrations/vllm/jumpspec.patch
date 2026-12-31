@@ -626,10 +626,10 @@ index 1e7f0e9..e0695f9 100644
      rejectable drafts: a first-decode-step request must keep its 1-token span
 diff --git a/tests/v1/spec_decode/test_jumpspec.py b/tests/v1/spec_decode/test_jumpspec.py
 new file mode 100644
-index 0000000..de71d9c
+index 0000000..3fdf389
 --- /dev/null
 +++ b/tests/v1/spec_decode/test_jumpspec.py
-@@ -0,0 +1,682 @@
+@@ -0,0 +1,687 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""JumpSpec's adapter format, launch checks and refinement head, and end-to-end
@@ -1048,6 +1048,11 @@ index 0000000..de71d9c
 +        acceptance_rate = compute_acceptance_rate(runner.llm.get_metrics())
 +
 +    assert len(expected) == len(actual) == len(prompts)
++    # Also after a near tie, where the two outputs can no longer be compared.
++    for ids, _, logprobs in expected + actual:
++        for token, scores in zip(ids, logprobs, strict=True):
++            assert all(math.isfinite(score.logprob) for score in scores.values())
++            assert scores[token].logprob == max(s.logprob for s in scores.values())
 +    for (ids, _, logprobs), (other_ids, _, other_logprobs) in zip(expected, actual):
 +        assert len(ids) == len(logprobs) == params.max_tokens
 +        assert len(other_ids) == len(other_logprobs) == params.max_tokens

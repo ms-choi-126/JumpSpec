@@ -46,7 +46,7 @@ TIE = 1.5
 SHARE = 0.01
 OWNED = ("--speculative-algorithm", "--jumpspec-adapter-path", "--model-path", "--model", "--config", "--revision",
          "--tokenizer-path", "--host", "--port", "--max-running-requests", "--max-running-requests-cap",
-         "--pp-max-micro-batch-size")
+         "--pp-max-micro-batch-size", "--speculative-draft-model-revision")
 
 
 class Server:
@@ -200,6 +200,7 @@ def compare(value, own, limit):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--adapter", required=True, help="adapter folder or Hugging Face repository")
+    ap.add_argument("--adapter-revision", help="branch, tag or commit of a Hugging Face adapter (default: main)")
     ap.add_argument("--model", default="Qwen/Qwen3.8-27B")
     ap.add_argument("--gpu", default=os.environ.get("CUDA_VISIBLE_DEVICES") or "0", help="default: CUDA_VISIBLE_DEVICES, or 0")
     ap.add_argument("--tokens", type=int, default=512)
@@ -208,8 +209,10 @@ def main():
     args = ap.parse_args()
     # argparse takes a unique beginning of an option for the whole one
     if owned := [a for a in args.server_args if a.startswith("--") and any(o.startswith(a.split("=")[0]) for o in OWNED)]:
-        ap.error(f"{', '.join(owned)} would change what is compared. Use --adapter and --model. "
+        ap.error(f"{', '.join(owned)} would change what is compared. Use --adapter, --adapter-revision and --model. "
                  f"The server takes 8 requests at once.")
+    if args.adapter_revision and os.path.isdir(args.adapter):
+        ap.error("--adapter-revision is for a Hugging Face adapter, and --adapter is a folder")
     if args.tokens < 64:
         ap.error("--tokens must be at least 64")
     if os.environ.get("SGLANG_USE_MODELSCOPE", "").lower() in ("1", "true") and not os.path.isdir(args.model):
@@ -225,7 +228,7 @@ def main():
     from huggingface_hub import snapshot_download
     from sglang.srt.speculative.jumpspec_checkpoint import resolve_jumpspec_path
     from transformers import AutoTokenizer, GenerationConfig
-    args.snapshot = resolve_jumpspec_path(args.adapter)
+    args.snapshot = resolve_jumpspec_path(args.adapter, revision=args.adapter_revision)
     if not os.path.isdir(args.model) and not any(a.startswith("--download-dir") for a in args.server_args):
         # here, because a server has 30 minutes to start
         snapshot_download(args.model, ignore_patterns=["*.bin", "*.pt", "*.pth", "*.gguf", "original/*"])
@@ -275,7 +278,7 @@ def main():
     ran = any(drafted(x) > 0 for kind in ("one", "batch") for x in js[kind])
     print(f"target alone {rate['target']:.0f} tokens/s, JumpSpec {rate['jumpspec']:.0f} tokens/s, "
           f"{rate['jumpspec'] / max(rate['target'], 1e-9):.2f}x, {per_round([t for x in js['one'] for t in x['ids']], rounds)} tokens per round")
-    if ran and sum(len(x["ids"]) for x in js["one"]) < 1.2 * rounds:
+    if ran and sum(len(x["ids"]) - 1 for x in js["one"]) < 1.2 * rounds:       # the first token comes from the prefill
         print("note: almost no draft token was accepted. Check that the adapter is trained and made for this target.")
     if bad or 1 in limits:
         print("FAIL")
