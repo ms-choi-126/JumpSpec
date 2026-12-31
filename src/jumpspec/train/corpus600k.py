@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import glob
 import gzip
 import hashlib
 import json
@@ -42,7 +41,8 @@ from pathlib import Path
 
 import numpy as np
 
-from jumpspec.train.prepare_data import CATEGORIES, npz_content_sha256, sha256_file, write_shard
+from jumpspec.train.prepare_data import (CATEGORIES, listed_shards, npz_content_sha256, sha256_file, shard_hashes,
+                                         write_shard)
 
 ORDER_TAG = "ours600k:"         # fixes the order of rows inside a domain: changing it selects another corpus
 DOMAIN = {"chat": "chat", "stem": "stem", "math": "math", "code": "code", "codealpaca": "code"}
@@ -106,7 +106,7 @@ def check_disjoint(train: dict, chosen: list[int], heldout: dict) -> None:
 
 
 def split_shards(prepared, split: str = "train") -> list[str]:
-    return sorted(glob.glob(os.path.join(str(prepared), split, "shard-*.ids.npy")))
+    return sorted(str(p) for p in (Path(prepared) / split).glob("shard-*.ids.npy"))
 
 
 def read_split(prepared, split: str = "train") -> dict:
@@ -114,7 +114,7 @@ def read_split(prepared, split: str = "train") -> dict:
     cols = collections.defaultdict(list)
     for sp in split_shards(prepared, split):
         ids = np.load(sp, mmap_mode="r")
-        with np.load(sp.replace(".ids.npy", ".meta.npz")) as npz:
+        with np.load(sp.removesuffix(".ids.npy") + ".meta.npz") as npz:
             z = {k: npz[k] for k in npz.files}
         off = z["offsets"]
         for i in range(len(z["prompt_len"])):
@@ -144,7 +144,7 @@ def select(prepared, targets=None, total: int | None = None,
     sid, rid, dom, phash, sig = [], [], [], [], []
     for sp in split_shards(prepared):
         ids = np.load(sp, mmap_mode="r")
-        npz = np.load(sp.replace(".ids.npy", ".meta.npz"), allow_pickle=True)
+        npz = np.load(sp.removesuffix(".ids.npy") + ".meta.npz", allow_pickle=True)
         z = {k: npz[k] for k in npz.files}
         off, pl, cat = z["offsets"], z["prompt_len"], z["category"]
         for i in range(len(pl)):
@@ -296,6 +296,9 @@ def run(prepared, out, targets=None, total: int | None = None, shard_rows: int =
                 or not np.array_equal(sub["ids"][j], src["ids"][i])):
             raise SystemExit(f"row {j} (source {i}) differs from the source")
     shutil.copytree(prepared / "heldout", part / "heldout")              # a copy: the corpus directory can be moved on its own
+    held_hashes = listed_shards(pman, "heldout")
+    if shard_hashes(part / "heldout") != held_hashes:
+        raise SystemExit("prepared heldout/ changed while the corpus was built")
     L = np.array([len(x) for x in sub["ids"]], dtype=np.int64)
     Pl = np.array(sub["prompt_len"], dtype=np.int64)
     rid_arr = np.array([str(x) for x in sub["row_id"]], dtype=object)
@@ -326,8 +329,7 @@ def run(prepared, out, targets=None, total: int | None = None, shard_rows: int =
                                  CATEGORIES[int(c)] for c in sub["category"]).items())),
                              "shards": shards},
                    "heldout": {"copy_of": "prepared heldout",
-                               "sha256": {p.name: sha256_file(p) for p in sorted((part / "heldout").iterdir())
-                                          if p.name.endswith((".ids.npy", ".meta.npz"))},
+                               "sha256": held_hashes,
                                "rows": pman.get("splits", {}).get("heldout", {}).get("rows")}},
         "sha256_row_id_sorted_by_row_index": hashlib.sha256(rid_blob).hexdigest(),
         "sha256_tsv_gz": sha256_file(part / "selection.tsv.gz"),

@@ -12,6 +12,7 @@ import pytest
 
 from jumpspec.train import corpus600k as C
 from jumpspec.train import prepare_data as PD
+from jumpspec.train.data import TrainShards
 from jumpspec.train.provenance import verify_corpus
 from test_prepare import TOK, _ledger, _row, _write
 
@@ -177,3 +178,44 @@ def test_no_row_of_both_splits(shared):
     C.check_disjoint(train, [0], held)              # only the selected rows count
     with pytest.raises(SystemExit, match=f"b has the {shared}"):
         C.check_disjoint(train, [0, 1], held)
+
+
+def test_heldout_from_checks_the_reference(tmp_path):
+    """Both kinds of reference give the same ids; a changed or unlisted held-out split is refused."""
+    (tmp_path / "x").mkdir()
+    prepared, out = _pool(tmp_path / "x", heldout_rows=8), tmp_path / "out"
+    C.run(prepared, out, targets=TARGETS, total=12)
+    ids = PD.heldout_from(prepared)
+    assert ids and ids == PD.heldout_from(out)
+    for ref in (prepared, out):
+        for e in ("ids.npy", "meta.npz"):
+            shutil.copy(ref / f"train/shard-00000.{e}", ref / f"heldout/shard-00000.{e}")
+        with pytest.raises(SystemExit, match="not the one of its manifest"):
+            PD.heldout_from(ref)
+    (out / "manifest.json").write_text("{}")
+    with pytest.raises(SystemExit, match="no held-out hashes"):
+        PD.heldout_from(out)
+
+
+def test_brackets_in_a_path_are_not_a_pattern(tmp_path):
+    """``pool[1]`` must not read the shards of ``pool1``."""
+    for name, rows in (("pool[1]", 8), ("pool1", 4)):
+        (tmp_path / name).mkdir()
+        _pool(tmp_path / name, heldout_rows=rows)
+    path = tmp_path / "pool[1]" / "prepared"
+    assert all(s.startswith(str(path)) for s in C.split_shards(path)) and C.split_shards(path)
+    with np.load(path / "heldout/shard-00000.meta.npz") as m:
+        assert len(TrainShards(path / "heldout")) == len(m["prompt_len"])
+
+
+def test_partly_read_sources_stay_smoke_only(tmp_path):
+    path = tmp_path / "gen-0.jsonl"
+    rows = [_row(f"c{i}", f"chat prompt number {i} about topic {i * 7}", "a chat answer " * 8) for i in range(40)]
+    _write(path, rows)
+    _ledger(path, len(rows))
+    sources, _ = PD.extra_sources([str(path)])
+    cat_of = {f"c{i}": "chat" for i in range(40)}
+    for limit in (None, path.stat().st_size // 2):
+        out = tmp_path / f"prepared-{limit}"
+        PD.build(PD.BuildConfig(out=str(out), sources=sources, cat_of=cat_of, heldout_rows=4, limit_bytes=limit), TOK)
+        assert json.loads((out / "manifest.json").read_text())["smoke_only"] is (limit is not None)

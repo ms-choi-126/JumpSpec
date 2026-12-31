@@ -76,7 +76,6 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import argparse
 import collections
-import glob
 import gzip
 import hashlib
 import json
@@ -536,7 +535,7 @@ def load_categories(nemotron: str, codealpaca: str) -> tuple[dict[str, str], dic
         import pyarrow.parquet as pq
     for split in ("chat", "stem", "math", "code") if nemotron else ():
         s = set()
-        for f in sorted(glob.glob(str(Path(nemotron) / f"{split}-*.parquet"))):
+        for f in sorted(Path(nemotron).glob(f"{split}-*.parquet")):
             names = pq.read_schema(f).names
             col = "uuid" if "uuid" in names else "id"
             s.update(pq.read_table(f, columns=[col]).column(0).to_pylist())
@@ -901,6 +900,7 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
         "created_unix": int(time.time()), "script": "jumpspec/train/prepare_data.py",
         "script_sha256": sha256_file(__file__), "argv": sys.argv, "seed": cfg.seed, "selection": selection,
         "full_corpus": cfg.limit_bytes is None and not cfg.train_rows,
+        "smoke_only": cfg.limit_bytes is not None,
         "format": {
             "layout": "{split}/shard-NNNNN.ids.npy (int32 flat) + shard-NNNNN.meta.npz",
             "meta_fields": ["offsets", "prompt_len", "category", "truncated", "row_id", "source_id", "src_file",
@@ -947,10 +947,29 @@ def read_source_ids(path) -> set[str]:
     return {ln.strip() for ln in lines}
 
 
+def listed_shards(manifest: dict[str, Any], split: str) -> dict[str, str]:
+    """File name -> sha256 of a split's shards, as a manifest of this script records them."""
+    return {Path(k).name: v["sha256"] for k, v in manifest.get("output_files", {}).items()
+            if k.startswith(f"{split}/") and k.endswith((".ids.npy", ".meta.npz"))}
+
+
+def shard_hashes(folder: Path) -> dict[str, str]:
+    return {p.name: sha256_file(p) for p in sorted(folder.iterdir()) if p.name.endswith((".ids.npy", ".meta.npz"))}
+
+
 def heldout_from(ref_dir) -> set[str]:
-    """The source_ids another build held out (its ``heldout/*.meta.npz``)."""
+    """The source_ids another build held out (its ``heldout/*.meta.npz``), which must be the files of its manifest."""
+    root = Path(ref_dir)
+    man = json.loads((root / "manifest.json").read_text()) if (root / "manifest.json").is_file() else {}
+    # a prepared directory lists its files, a corpus directory records the hashes of its copy
+    want = man.get("splits", {}).get("heldout", {}).get("sha256") or listed_shards(man, "heldout")
+    if not want:
+        raise SystemExit(f"--heldout-from {ref_dir}: its manifest has no held-out hashes; "
+                         "check the split yourself and give its source_ids with --heldout-ids")
+    if not (root / "heldout").is_dir() or shard_hashes(root / "heldout") != want:
+        raise SystemExit(f"--heldout-from {ref_dir}: heldout/ is not the one of its manifest")
     ref: set[str] = set()
-    for f in sorted(glob.glob(str(Path(ref_dir) / "heldout" / "*.meta.npz"))):
+    for f in sorted((root / "heldout").glob("*.meta.npz")):
         with np.load(f) as m:
             ref.update(str(x) for x in m["source_id"].tolist())
     if not ref:

@@ -67,7 +67,7 @@ class TrainShards:
 
     def __init__(self, path, ns: int = NS) -> None:
         self.path = str(path)
-        prefixes = sorted(p[: -len(".meta.npz")] for p in glob.glob(os.path.join(self.path, "*.meta.npz")))
+        prefixes = sorted(p[: -len(".meta.npz")] for p in glob.glob(os.path.join(glob.escape(self.path), "*.meta.npz")))
         if not prefixes:
             raise FileNotFoundError(f"no *.meta.npz shards under {self.path}")
         self._ids, offs, lens, plen, shard = [], [], [], [], []
