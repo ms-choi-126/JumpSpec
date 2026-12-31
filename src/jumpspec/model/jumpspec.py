@@ -31,7 +31,7 @@ from jumpspec.model.hybrid import (LORA_TARGETS, CaptureContext, ContextRecord, 
 
 BONUS_TAG = 0x1B0
 GDN_MODES = ("scan", "split")
-ADAPTER_FORMAT = "jumpspec-hybrid-adapters-v1"
+ADAPTER_FORMAT = "jumpspec-hybrid-adapters-v2"
 
 
 def bonus_seed(seed: int) -> int:
@@ -199,12 +199,17 @@ def save_adapters(model: JumpSpec, path, extra: dict | None = None) -> None:
     tmp.replace(path)
 
 
+def check_format(meta: dict) -> None:
+    if meta.get("format") != ADAPTER_FORMAT:
+        raise ValueError(f"the checkpoint has format {meta.get('format')}, this version reads {ADAPTER_FORMAT}. "
+                         "Load or export it with the version that saved it.")
+
+
 def load_adapters(target: HybridLM, path, adapter_dtype=None) -> JumpSpec:
     """Rebuild a :class:`JumpSpec` around ``target`` from ``adapters.pt``."""
     state = torch.load(path, map_location="cpu", weights_only=True)
     meta = state["meta"]
-    if meta.get("format") != ADAPTER_FORMAT:
-        raise ValueError(f"{path}: not an {ADAPTER_FORMAT} checkpoint")
+    check_format(meta)
     if meta["n_layers"] != target.n_layers:
         raise ValueError(f"{path}: trained for {meta['n_layers']} layers, target has {target.n_layers}")
     refine_head = None

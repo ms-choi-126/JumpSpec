@@ -19,6 +19,7 @@ from pathlib import Path
 import torch
 
 from jumpspec.model.config import TARGET_REPO
+from jumpspec.model.jumpspec import check_format
 
 FORMAT_VERSION = 1
 CONFIG, WEIGHTS, TRAINING = "jumpspec_config.json", "model.safetensors", "training.json"
@@ -27,6 +28,7 @@ CONFIG, WEIGHTS, TRAINING = "jumpspec_config.json", "model.safetensors", "traini
 def export_state(state: dict, base_model: str = TARGET_REPO) -> tuple[dict, dict, dict]:
     """(tensors, adapter config, training record) of an ``adapters.pt`` payload."""
     meta, params = state["meta"], state["params"]
+    check_format(meta)
     if "refine_head" not in state:
         raise ValueError("the checkpoint has no refinement head")
     if meta["gdn_mode"] != "scan" or meta["max_block"] != meta["block"] + 1:
