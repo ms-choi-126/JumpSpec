@@ -1,5 +1,5 @@
 diff --git a/.buildkite/test_areas/spec_decode.yaml b/.buildkite/test_areas/spec_decode.yaml
-index b75e582..bbd7272 100644
+index b75e58260..bbd7272a3 100644
 --- a/.buildkite/test_areas/spec_decode.yaml
 +++ b/.buildkite/test_areas/spec_decode.yaml
 @@ -18,6 +18,7 @@ steps:
@@ -11,7 +11,7 @@ index b75e582..bbd7272 100644
      - vllm/platforms/
      - vllm/sampling_params.py
 diff --git a/docs/features/speculative_decoding/README.md b/docs/features/speculative_decoding/README.md
-index 7ca649d..40f107d 100644
+index 7ca649de1..40f107dd7 100644
 --- a/docs/features/speculative_decoding/README.md
 +++ b/docs/features/speculative_decoding/README.md
 @@ -13,6 +13,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods
@@ -32,10 +32,10 @@ index 7ca649d..40f107d 100644
  | Suffix decoding | Low to medium gain | Medium gain | No extra draft model; matches against prior responses too. |
 diff --git a/docs/features/speculative_decoding/jumpspec.md b/docs/features/speculative_decoding/jumpspec.md
 new file mode 100644
-index 0000000..d33b1ed
+index 000000000..7547be6bd
 --- /dev/null
 +++ b/docs/features/speculative_decoding/jumpspec.md
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,70 @@
 +# JumpSpec
 +
 +JumpSpec drafts with the target model's own final layers. A draft pass starts from
@@ -49,25 +49,32 @@ index 0000000..d33b1ed
 +
 +`model` is a JumpSpec adapter, a folder or Hub repo with `jumpspec_config.json` and
 +`model.safetensors`. It must be trained for the target you serve: vLLM compares the
-+layer count, the hidden size and a sample of the LM head with those of the adapter's target and
-+refuses to start if they differ. To download it to another folder, set
-+`"draft_load_config": {"download_dir": "<folder>"}`.
++layer count, the hidden size and a sample of the LM head with those of the adapter's
++target and refuses to start if they differ.
 +
 +For a dense target:
 +
 +```bash
-+vllm serve <target> \
-+    --speculative-config '{"method": "jumpspec", "model": "<adapter>"}'
++vllm serve Qwen/Qwen3-4B \
++    --speculative-config '{"method": "jumpspec", "model": "furiosa-ai/Qwen3-4B-JumpSpec"}'
 +```
 +
-+For a hybrid Qwen3.5 target:
++For a hybrid Qwen3.5-style target:
 +
 +```bash
-+vllm serve <target> \
++vllm serve Qwen/Qwen3.8-27B \
 +    --language-model-only \
 +    --no-enable-prefix-caching \
-+    --speculative-config '{"method": "jumpspec", "model": "<adapter>"}'
++    --max-num-seqs 128 \
++    --speculative-config '{"method": "jumpspec", "model": "furiosa-ai/Qwen3.8-27B-JumpSpec"}'
 +```
++
++Every request slot of a hybrid target holds recurrent state, so the default
++`--max-num-seqs` may not fit on one GPU.
++
++The adapter is downloaded to the Hugging Face cache, also when `--download-dir` is set.
++To choose another folder, set `"draft_load_config": {"download_dir": "<folder>"}` in the
++speculative config. Set `"revision"` there to choose a revision of the repo.
 +
 +`num_speculative_tokens` defaults to the adapter's block size, the number of tokens
 +it was trained to draft. Smaller values are allowed, larger ones are not.
@@ -90,6 +97,8 @@ index 0000000..d33b1ed
 +offloading, ReplaySSM, watermarking, adaptive verification and rejection sampling
 +methods other than `standard`.
 +
++On hybrid targets, requests whose prompt arrives in chunks (input streaming) are refused.
++
 +The adapter's weights cannot be updated in a running server. When the target's weights
 +are updated, the adapter is kept, but it was trained for the old weights and may accept
 +fewer tokens.
@@ -98,7 +107,7 @@ index 0000000..d33b1ed
 +[acceptance metrics](acceptance_metrics.md) and the
 +[benchmark CLI](../../benchmarking/cli.md).
 diff --git a/tests/kernels/mamba/test_causal_conv1d.py b/tests/kernels/mamba/test_causal_conv1d.py
-index 0a9d8c0..521a594 100644
+index 0a9d8c060..521a59493 100644
 --- a/tests/kernels/mamba/test_causal_conv1d.py
 +++ b/tests/kernels/mamba/test_causal_conv1d.py
 @@ -411,6 +411,40 @@ def test_causal_conv1d_update_ragged_varlen(
@@ -143,7 +152,7 @@ index 0a9d8c0..521a594 100644
      q_lens_cfg, dim, width, has_bias, silu_activation, itype
  ):
 diff --git a/tests/kernels/mamba/test_gdn_fused_mtp.py b/tests/kernels/mamba/test_gdn_fused_mtp.py
-index 17d5575..f294b1b 100644
+index 17d557573..f294b1b88 100644
 --- a/tests/kernels/mamba/test_gdn_fused_mtp.py
 +++ b/tests/kernels/mamba/test_gdn_fused_mtp.py
 @@ -30,6 +30,7 @@ from tests.v1.attention.utils import (  # noqa: E402
@@ -354,19 +363,18 @@ index 17d5575..f294b1b 100644
  @pytest.mark.parametrize(
      "use_replayssm,query_lens,activation",
 diff --git a/tests/model_executor/model_loader/test_weight_checksum.py b/tests/model_executor/model_loader/test_weight_checksum.py
-index f83bd5b..a7d6830 100644
+index f83bd5b3a..d3d038cdf 100644
 --- a/tests/model_executor/model_loader/test_weight_checksum.py
 +++ b/tests/model_executor/model_loader/test_weight_checksum.py
-@@ -16,6 +16,8 @@ from vllm.model_executor.model_loader.weight_checksum import (
+@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader.weight_checksum import (
      zero_weights,
  )
  from vllm.v1.worker import weight_checker as worker_weight_checker
-+from vllm.v1.worker.gpu.spec_decode.jumpspec.config import JumpSpecSpeculatorConfig
 +from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
  from vllm.v1.worker.gpu_worker import Worker
  
  pytestmark = pytest.mark.cpu_test
-@@ -105,6 +107,7 @@ def _make_worker(
+@@ -105,6 +106,7 @@ def _make_worker(
      spec: str = "resident",
      pp_size: int = 1,
      draft_updates: bool = True,
@@ -374,7 +382,7 @@ index f83bd5b..a7d6830 100644
      parallel_config: ParallelConfig | None = None,
  ) -> Worker:
      worker = object.__new__(Worker)
-@@ -115,7 +118,9 @@ def _make_worker(
+@@ -115,7 +117,9 @@ def _make_worker(
          None
          if spec == "none"
          else SimpleNamespace(
@@ -385,14 +393,25 @@ index f83bd5b..a7d6830 100644
          )
      )
      worker.model_runner = SimpleNamespace(
-@@ -142,7 +147,14 @@ _RESIDENT = "resident speculative draft model"
+@@ -131,6 +135,10 @@ def _make_worker(
+ _RESIDENT = "resident speculative draft model"
+ 
+ 
++class _FixedDraftConfig(SpeculatorConfig):
++    supports_draft_weight_updates = False
++
++
+ @pytest.mark.parametrize(
+     "model,reset,kwargs,expected",
+     [
+@@ -142,7 +150,14 @@ _RESIDENT = "resident speculative draft model"
          ("draft", False, {"pp_size": 2}, None),
          ("draft", True, {"pp_size": 2}, "pipeline parallelism"),
          ("both", True, {"draft_updates": False}, "supports draft weight updates"),
 +        (
 +            "draft",
 +            True,
-+            {"speculator_config": JumpSpecSpeculatorConfig},
++            {"speculator_config": _FixedDraftConfig},
 +            "supports draft weight updates",
 +        ),
          ("draft", True, {"derived": True}, "derived weights"),
@@ -400,11 +419,11 @@ index f83bd5b..a7d6830 100644
      ],
      ids=[
          "target-always-ok",
-@@ -153,11 +165,13 @@ _RESIDENT = "resident speculative draft model"
+@@ -153,11 +168,13 @@ _RESIDENT = "resident speculative draft model"
          "pp-checksum-ok",
          "pp-reset",
          "no-draft-updates",
-+        "draft-shares-target-weights",
++        "draft-weights-are-fixed",
          "derived-weights",
 +        "draft-without-parameters",
      ],
@@ -415,9 +434,24 @@ index f83bd5b..a7d6830 100644
      if kwargs.pop("derived", False):
          draft.refresh_derived_weights = lambda: None
      worker = _make_worker(nn.Linear(1, 1), draft, **kwargs)
+diff --git a/tests/model_executor/test_flashinfer_autotune_warmup.py b/tests/model_executor/test_flashinfer_autotune_warmup.py
+index 9e858251b..9ba3c5faf 100644
+--- a/tests/model_executor/test_flashinfer_autotune_warmup.py
++++ b/tests/model_executor/test_flashinfer_autotune_warmup.py
+@@ -179,7 +179,9 @@ def _make_runner(modules, *, max_tokens: int = 8192):
+     parallel_config = ParallelConfig()
+     return SimpleNamespace(
+         parallel_config=parallel_config,
+-        scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
++        scheduler_config=SimpleNamespace(
++            max_num_batched_tokens=max_tokens, max_num_active_seqs=None
++        ),
+         vllm_config=SimpleNamespace(
+             model_config=None,
+             attention_config=SimpleNamespace(hisparse_config=None),
 diff --git a/tests/v1/attention/test_gdn_read_only_spec.py b/tests/v1/attention/test_gdn_read_only_spec.py
 new file mode 100644
-index 0000000..89191e8
+index 000000000..89191e8c7
 --- /dev/null
 +++ b/tests/v1/attention/test_gdn_read_only_spec.py
 @@ -0,0 +1,145 @@
@@ -567,7 +601,7 @@ index 0000000..89191e8
 +        device=DEVICE,
 +    )
 diff --git a/tests/v1/core/test_aux_objects.py b/tests/v1/core/test_aux_objects.py
-index 7700f1e..69a4481 100644
+index 7700f1ebb..69a448194 100644
 --- a/tests/v1/core/test_aux_objects.py
 +++ b/tests/v1/core/test_aux_objects.py
 @@ -854,6 +854,7 @@ def test_engine_core_checks_and_salts_object_requests(
@@ -579,10 +613,10 @@ index 7700f1e..69a4481 100644
      )
      core.mm_receiver_cache = None
 diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
-index 1e7f0e9..e0695f9 100644
+index 66736d99e..73d98325b 100644
 --- a/tests/v1/core/test_scheduler.py
 +++ b/tests/v1/core/test_scheduler.py
-@@ -4024,6 +4024,41 @@ def test_spec_decode_padding_resumed_request_without_running_requests():
+@@ -4046,6 +4046,41 @@ def test_spec_decode_padding_resumed_request_without_running_requests():
      assert out.scheduled_spec_decode_tokens[resumed.request_id] == [-1] * num_spec
  
  
@@ -626,10 +660,10 @@ index 1e7f0e9..e0695f9 100644
      rejectable drafts: a first-decode-step request must keep its 1-token span
 diff --git a/tests/v1/spec_decode/test_jumpspec.py b/tests/v1/spec_decode/test_jumpspec.py
 new file mode 100644
-index 0000000..3fdf389
+index 000000000..3a956bd7b
 --- /dev/null
 +++ b/tests/v1/spec_decode/test_jumpspec.py
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,701 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""JumpSpec's adapter format, launch checks and refinement head, and end-to-end
@@ -661,10 +695,12 @@ index 0000000..3fdf389
 +    set_current_vllm_config,
 +)
 +from vllm.config.compilation import CompilationMode, CUDAGraphMode
++from vllm.exceptions import VLLMValidationError
 +from vllm.forward_context import ForwardContext, get_forward_context
 +from vllm.model_executor.model_loader.utils import initialize_model
 +from vllm.platforms import current_platform
 +from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
++from vllm.v1.engine.utils import validate_input_streaming
 +from vllm.v1.kv_cache_interface import KVCacheConfig
 +from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
 +from vllm.v1.worker.gpu.block_table import BlockTables
@@ -814,6 +850,8 @@ index 0000000..3fdf389
 +_KV_TRANSFER = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_both")
 +_CPU_OFFLOAD = OffloadConfig(uva={"cpu_offload_gb": 1})
 +_SMALL_STEPS = SchedulerConfig.default_factory(max_num_scheduled_tokens=4)
++_SMALL_CHUNKS = SchedulerConfig.default_factory(long_prefill_token_threshold=4)
++_CHUNKS = SchedulerConfig.default_factory(long_prefill_token_threshold=5)
 +
 +
 +@pytest.mark.parametrize(
@@ -826,6 +864,7 @@ index 0000000..3fdf389
 +        (False, {"model": {"dtype": "float16"}}, "--dtype bfloat16"),
 +        (False, {"model": {"quantization": "fp8"}}, "unquantized"),
 +        (True, {"model": {"language_model_only": False}}, "--language-model-only"),
++        (False, {"load_config": LoadConfig(load_format="dummy")}, "--load-format"),
 +        (False, {"parallel": {"data_parallel_size": 2}}, "one GPU"),
 +        (False, {"parallel": _UBATCHING}, "--ubatch-size"),
 +        (True, {"cache": {"enable_prefix_caching": True}}, "--no-enable-prefix"),
@@ -835,6 +874,8 @@ index 0000000..3fdf389
 +        (False, {"block": 16}, None),
 +        (False, {"lora_config": LoRAConfig()}, "--enable-lora"),
 +        (False, {"scheduler_config": _SMALL_STEPS}, "--max-num-scheduled-tokens"),
++        (False, {"scheduler_config": _SMALL_CHUNKS}, "--long-prefill-token-threshold"),
++        (False, {"scheduler_config": _CHUNKS}, None),
 +        (False, {"kv_transfer_config": _KV_TRANSFER}, "--kv-transfer-config"),
 +        (False, {"offload_config": _CPU_OFFLOAD}, "--cpu-offload-gb"),
 +    ],
@@ -858,6 +899,13 @@ index 0000000..3fdf389
 +    ]
 +    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
 +    assert len(JumpSpecSpeculatorConfig.unsupported_settings(vllm_config)) == 2
++
++
++def test_input_streaming_needs_a_dense_target(tmp_path):
++    """The recurrent state of a hybrid target cannot rewind for the next chunk."""
++    validate_input_streaming(_vllm_config(tmp_path))
++    with pytest.raises(VLLMValidationError, match="'jumpspec' on hybrid models"):
++        validate_input_streaming(_vllm_config(tmp_path, is_hybrid=True))
 +
 +
 +# --- Refinement head ---
@@ -1319,7 +1367,7 @@ index 0000000..3fdf389
 +    return _norm(refined[None])[0]
 diff --git a/tests/v1/spec_decode/test_jumpspec_model.py b/tests/v1/spec_decode/test_jumpspec_model.py
 new file mode 100644
-index 0000000..133b79c
+index 000000000..133b79c37
 --- /dev/null
 +++ b/tests/v1/spec_decode/test_jumpspec_model.py
 @@ -0,0 +1,380 @@
@@ -1704,7 +1752,7 @@ index 0000000..133b79c
 +        head={},
 +    )
 diff --git a/tests/v1/streaming_input/test_async_llm_streaming.py b/tests/v1/streaming_input/test_async_llm_streaming.py
-index 258ed45..da0a6d4 100644
+index 258ed4577..353536f10 100644
 --- a/tests/v1/streaming_input/test_async_llm_streaming.py
 +++ b/tests/v1/streaming_input/test_async_llm_streaming.py
 @@ -2,6 +2,7 @@
@@ -1715,23 +1763,22 @@ index 258ed45..da0a6d4 100644
  from collections.abc import AsyncGenerator
  from unittest import mock
  from unittest.mock import AsyncMock, MagicMock
-@@ -128,6 +129,25 @@ def test_resumable_requests_rejected_for_non_decoder_models(
+@@ -128,6 +129,24 @@ def test_resumable_requests_rejected_for_non_decoder_models(
          AsyncLLM._validate_resumable_request(llm)
  
  
-+@pytest.mark.parametrize("method,is_hybrid", [("jumpspec", True), ("mtp", True)])
-+def test_resumable_requests_rejected_before_any_chunk_is_sent(
-+    method: str, is_hybrid: bool
-+):
++@pytest.mark.parametrize("is_supported", [True, False])
++def test_resumable_requests_rejected_before_any_chunk_is_sent(is_supported: bool):
 +    llm = MagicMock()
 +    llm.vllm_config.is_mm_encoder_only = False
 +    llm.model_config.is_diffusion = False
-+    llm.vllm_config.speculative_config.method = method
-+    llm.vllm_config.model_config.is_hybrid = is_hybrid
++    llm.vllm_config.model_config.is_hybrid = True
++    speculator_config = llm.vllm_config.speculative_config.speculator_config
++    speculator_config.supports_hybrid_input_streaming = is_supported
 +    rejected = (
-+        pytest.raises(VLLMValidationError, match="Input streaming is not supported")
-+        if method == "jumpspec"
-+        else contextlib.nullcontext()
++        contextlib.nullcontext()
++        if is_supported
++        else pytest.raises(VLLMValidationError, match="Input streaming is not supp")
 +    )
 +
 +    with rejected:
@@ -1742,10 +1789,24 @@ index 258ed45..da0a6d4 100644
  async def test_generate_with_async_generator():
      """Test generate with an async input generator.
 diff --git a/tests/v1/worker/test_mixed_warmup_gate.py b/tests/v1/worker/test_mixed_warmup_gate.py
-index d893ef4..20b2437 100644
+index d893ef418..0e962e1fc 100644
 --- a/tests/v1/worker/test_mixed_warmup_gate.py
 +++ b/tests/v1/worker/test_mixed_warmup_gate.py
-@@ -29,7 +29,11 @@ def _fail(*args, **kwargs):
+@@ -3,11 +3,13 @@
+ """Tests for the max_num_reqs gate on the V2 mixed prefill+decode warmup."""
+ 
+ from types import SimpleNamespace
++from unittest.mock import MagicMock
+ 
+ import pytest
+ import torch
+ 
+ from tests.v1.core.utils import new_kv_cache_group
++from vllm.model_executor.warmup.step5_dsa_warmup import run_step5_scored_prefill_warmup
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+ from vllm.v1.worker.gpu import warmup
+@@ -29,7 +31,11 @@ def _fail(*args, **kwargs):
  def test_mixed_warmup_skipped_for_single_seq(max_num_reqs):
      """A mixed prefill+decode step needs >=2 requests; with max_num_reqs < 2
      the warmup must be skipped without touching the worker callbacks."""
@@ -1758,7 +1819,7 @@ index d893ef4..20b2437 100644
  
      assert (
          run_mixed_prefill_decode_warmup(
-@@ -47,6 +51,7 @@ def test_mixed_warmup_disables_watermarking():
+@@ -47,6 +53,7 @@ def test_mixed_warmup_disables_watermarking():
      runner = SimpleNamespace(
          is_pooling_model=False,
          max_num_reqs=2,
@@ -1766,7 +1827,7 @@ index d893ef4..20b2437 100644
          max_num_tokens=32,
          speculative_config=None,
          kv_cache_config=KVCacheConfig(
-@@ -89,6 +94,7 @@ def test_mixed_warmup_reserves_drafting_slots():
+@@ -89,6 +96,7 @@ def test_mixed_warmup_reserves_drafting_slots():
      runner = SimpleNamespace(
          is_pooling_model=False,
          max_num_reqs=2,
@@ -1774,7 +1835,7 @@ index d893ef4..20b2437 100644
          max_num_tokens=32,
          speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=1),
          kv_cache_config=KVCacheConfig(
-@@ -121,6 +127,7 @@ def test_mixed_warmup_skips_when_drafting_slots_exhaust_budget():
+@@ -121,6 +129,7 @@ def test_mixed_warmup_skips_when_drafting_slots_exhaust_budget():
      runner = SimpleNamespace(
          is_pooling_model=False,
          max_num_reqs=2,
@@ -1782,8 +1843,65 @@ index d893ef4..20b2437 100644
          max_num_tokens=4,
          max_model_len=128,
          speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=1),
+@@ -135,6 +144,56 @@ def test_mixed_warmup_skips_when_drafting_slots_exhaust_budget():
+     )
+ 
+ 
++def test_mixed_warmup_holds_at_most_max_num_active_seqs():
++    """The scheduler never puts more requests into a step, so buffers sized by
++    the limit must not see more during warmup."""
++    outputs: list[SchedulerOutput] = []
++    runner = SimpleNamespace(
++        is_pooling_model=False,
++        max_num_reqs=8,
++        scheduler_config=SimpleNamespace(max_num_active_seqs=2),
++        max_num_tokens=128,
++        speculative_config=None,
++        kv_cache_config=KVCacheConfig(
++            num_blocks=128, kv_cache_tensors=[], kv_cache_groups=[_kv_cache_group()]
++        ),
++        vllm_config=SimpleNamespace(
++            num_lookahead_tokens=0,
++            num_scheduled_spec_tokens=0,
++            parallel_config=SimpleNamespace(max_dcp_size=1),
++        ),
++        max_model_len=17,
++        model_config=SimpleNamespace(get_vocab_size=lambda: 64),
++        num_speculative_steps=0,
++        model_state=SimpleNamespace(max_encoder_len=0),
++        kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
++        block_tables=SimpleNamespace(redirect_writes_to_null_block=False),
++    )
++
++    assert run_mixed_prefill_decode_warmup(
++        runner,
++        worker_execute_model=outputs.append,
++        worker_sample_tokens=lambda grammar_output: None,
++        num_tokens=runner.max_num_tokens,
++    )
++
++    assert max(len(output.num_scheduled_tokens) for output in outputs) == 2
++
++
++def test_one_active_seq_still_warms_up_a_prefill():
++    runner = MagicMock(max_num_reqs=8, max_model_len=8192)
++    runner.scheduler_config.max_num_active_seqs = 1
++    worker = SimpleNamespace(
++        model_runner=runner,
++        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
++        execute_model=_fail,
++        sample_tokens=_fail,
++    )
++
++    assert run_step5_scored_prefill_warmup(worker, topk=512)
++    runner._dummy_run.assert_called_once()
++
++
+ @pytest.mark.parametrize("fail_warmup", [False, True])
+ def test_kernel_warmup_restores_uncalibrated_adaptive_manager(monkeypatch, fail_warmup):
+     """Startup must warm fixed drafts before calibration and retain its manager."""
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
-index 67e8334..7c5a9a2 100644
+index 67e8334dd..7c5a9a27a 100644
 --- a/vllm/config/speculative.py
 +++ b/vllm/config/speculative.py
 @@ -125,6 +125,7 @@ SpeculativeMethod = Literal[
@@ -1795,7 +1913,7 @@ index 67e8334..7c5a9a2 100644
      EagleModelTypes,
      NgramGPUTypes,
 diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-index feec1b2..5bf6289 100644
+index feec1b2e9..5bf628999 100644
 --- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 +++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 @@ -2516,6 +2516,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
@@ -1853,7 +1971,7 @@ index feec1b2..5bf6289 100644
          assert cu_seqlens is not None
          assert num_accepted_tokens is not None
 diff --git a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
-index 8cdd634..f794b17 100644
+index 8cdd6340c..f794b1700 100644
 --- a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
 +++ b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
 @@ -807,6 +807,7 @@ def _causal_conv1d_update_kernel(
@@ -1916,8 +2034,85 @@ index 8cdd634..f794b17 100644
      causal_conv1d_fn = causal_conv1d_fn_cpu_dispatch  # ty: ignore[invalid-assignment]
 -    causal_conv1d_update = causal_conv1d_update_cpu_dispatch  # ty: ignore[invalid-assignment]
 +    causal_conv1d_update = _causal_conv1d_update_cpu  # ty: ignore[invalid-assignment]
+diff --git a/vllm/model_executor/warmup/flashinfer_sparse_mla_warmup.py b/vllm/model_executor/warmup/flashinfer_sparse_mla_warmup.py
+index aebe628de..fa38fd971 100644
+--- a/vllm/model_executor/warmup/flashinfer_sparse_mla_warmup.py
++++ b/vllm/model_executor/warmup/flashinfer_sparse_mla_warmup.py
+@@ -18,7 +18,10 @@ from vllm.utils.flashinfer import autotune as flashinfer_autotune
+ from vllm.utils.flashinfer import has_flashinfer
+ from vllm.utils.math_utils import cdiv
+ from vllm.v1.worker.extensible_kv_cache import ensure_kv_cache_blocks
+-from vllm.v1.worker.gpu.warmup import run_mixed_prefill_decode_warmup
++from vllm.v1.worker.gpu.warmup import (
++    max_num_step_reqs,
++    run_mixed_prefill_decode_warmup,
++)
+ 
+ if TYPE_CHECKING:
+     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+@@ -166,7 +169,7 @@ def _run_flashinfer_sparse_mla_decode_autotune(
+     with torch.inference_mode():
+         warmup_executed = True
+         if is_leader:
+-            if runner.max_num_reqs >= 2:
++            if max_num_step_reqs(runner) >= 2:
+                 warmup_executed = run_mixed_prefill_decode_warmup(
+                     runner,
+                     worker.execute_model,
+@@ -179,7 +182,7 @@ def _run_flashinfer_sparse_mla_decode_autotune(
+                 with flashinfer_autotune(True, cache=str(cache_path)):
+                     runner._dummy_run(**dummy_run_kwargs)
+         else:
+-            if runner.max_num_reqs >= 2:
++            if max_num_step_reqs(runner) >= 2:
+                 warmup_executed = run_mixed_prefill_decode_warmup(
+                     runner,
+                     worker.execute_model,
+@@ -249,7 +252,7 @@ def _run_sparse_mla_decode_autotune_v2(
+         )
+ 
+     with torch.inference_mode():
+-        if runner.max_num_reqs >= 2:
++        if max_num_step_reqs(runner) >= 2:
+             warmup_executed = run_mixed_prefill_decode_warmup(
+                 runner,
+                 worker.execute_model,
+@@ -321,7 +324,7 @@ def deepseek_v4_sparse_mla_attention_warmup(worker: "Worker") -> None:
+     )
+     mixed_warmup_done = _deepseek_v4_sparse_mla_decode_autotune(worker, mixed_tokens)
+     if not mixed_warmup_done:
+-        if runner.max_num_reqs >= 2:
++        if max_num_step_reqs(runner) >= 2:
+             run_mixed_prefill_decode_warmup(
+                 runner,
+                 worker.execute_model,
+diff --git a/vllm/model_executor/warmup/step5_dsa_warmup.py b/vllm/model_executor/warmup/step5_dsa_warmup.py
+index adec75eb1..41a0829c2 100644
+--- a/vllm/model_executor/warmup/step5_dsa_warmup.py
++++ b/vllm/model_executor/warmup/step5_dsa_warmup.py
+@@ -12,7 +12,10 @@ from typing import TYPE_CHECKING
+ 
+ from vllm.logger import init_logger
+ from vllm.platforms import current_platform
+-from vllm.v1.worker.gpu.warmup import run_mixed_prefill_decode_warmup
++from vllm.v1.worker.gpu.warmup import (
++    max_num_step_reqs,
++    run_mixed_prefill_decode_warmup,
++)
+ 
+ if TYPE_CHECKING:
+     from vllm.v1.worker.gpu_worker import Worker
+@@ -68,7 +71,7 @@ def run_step5_scored_prefill_warmup(worker: "Worker", topk: int) -> bool:
+         )
+         return False
+     logger.info("Warming up Step5 DSA scored prefill with %d tokens.", num_tokens)
+-    if runner.max_num_reqs >= 2:
++    if max_num_step_reqs(runner) >= 2:
+         run_mixed_prefill_decode_warmup(
+             runner,
+             worker.execute_model,
 diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
-index cb503be..4142e85 100644
+index cb503be09..4142e8583 100644
 --- a/vllm/v1/attention/backends/gdn_attn.py
 +++ b/vllm/v1/attention/backends/gdn_attn.py
 @@ -187,6 +187,12 @@ class GDNAttentionMetadata:
@@ -2010,10 +2205,10 @@ index cb503be..4142e85 100644
  class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
      kv_cache_spec: MambaSpec
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 85a442a..c9a80fa 100644
+index 7fe3dfd1f..90f20a2f9 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -1526,7 +1526,9 @@ class Scheduler(SchedulerInterface):
+@@ -1525,7 +1525,9 @@ class Scheduler(SchedulerInterface):
                          and self.num_sampled_tokens_per_step > 0
                          and num_new_tokens == 1
                          and not prefill_scheduled
@@ -2024,7 +2219,7 @@ index 85a442a..c9a80fa 100644
                      ):
                          padded_num_tokens = 1 + self.num_spec_tokens
                          # Pad only when there is room for the sampled token(s).
-@@ -1569,18 +1571,6 @@ class Scheduler(SchedulerInterface):
+@@ -1568,18 +1570,6 @@ class Scheduler(SchedulerInterface):
                          )
                          if num_new_tokens == 0:
                              break
@@ -2043,7 +2238,7 @@ index 85a442a..c9a80fa 100644
  
                      # Schedule encoder inputs.
                      if request.has_encoder_inputs:
-@@ -1615,6 +1605,17 @@ class Scheduler(SchedulerInterface):
+@@ -1614,6 +1604,17 @@ class Scheduler(SchedulerInterface):
                          # requires full prefill.
                          num_new_tokens = 0
  
@@ -2062,7 +2257,7 @@ index 85a442a..c9a80fa 100644
                          # The request cannot be scheduled. Release any encoder
                          # cache hits pinned before num_new_tokens dropped to 0,
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index 052b3b9..896602b 100644
+index 052b3b98c..896602b87 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -80,6 +80,7 @@ from vllm.v1.engine.output_processor import (
@@ -2084,7 +2279,7 @@ index 052b3b9..896602b 100644
      @staticmethod
      def _validate_streaming_input_sampling_params(
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index c7c531a..08d7a2e 100644
+index cf6b22f85..2013f3aa1 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -112,6 +112,7 @@ from vllm.v1.engine.utils import (
@@ -2095,7 +2290,7 @@ index c7c531a..08d7a2e 100644
  )
  from vllm.v1.executor import Executor
  from vllm.v1.fault_tolerance.engine_core_sentinel import (
-@@ -1318,6 +1319,9 @@ class EngineCore:
+@@ -1319,6 +1320,9 @@ class EngineCore:
              )
  
          # The sender cache has already been updated, even for rejected requests.
@@ -2106,7 +2301,7 @@ index c7c531a..08d7a2e 100644
              supported_pooling_tasks = [
                  task for task in self.get_supported_tasks() if task in POOLING_TASKS
 diff --git a/vllm/v1/engine/utils.py b/vllm/v1/engine/utils.py
-index 93e30ff..6f22274 100644
+index 93e30ff9d..150f307ee 100644
 --- a/vllm/v1/engine/utils.py
 +++ b/vllm/v1/engine/utils.py
 @@ -18,6 +18,7 @@ import zmq
@@ -2117,34 +2312,33 @@ index 93e30ff..6f22274 100644
  from vllm.logger import init_logger
  from vllm.platforms import current_platform
  from vllm.ray.ray_env import get_env_vars_to_copy
-@@ -40,6 +41,21 @@ if TYPE_CHECKING:
+@@ -44,6 +45,20 @@ STARTUP_POLL_PERIOD_MS = 10000
+ ROCM_ENGINE_PROCESS_SHUTDOWN_TIMEOUT_S = 15.0
  
- logger = init_logger(__name__)
  
-+
 +def validate_input_streaming(vllm_config: VllmConfig) -> None:
 +    """Refuse a request whose prompt arrives in chunks where it cannot be served."""
 +    spec_config = vllm_config.speculative_config
 +    if (
 +        spec_config is not None
-+        and spec_config.method == "jumpspec"
 +        and vllm_config.model_config.is_hybrid
++        and not spec_config.speculator_config.supports_hybrid_input_streaming
 +    ):
-+        # The next chunk would read the recurrent state of an earlier token.
 +        raise VLLMValidationError(
-+            "Input streaming is not supported with JumpSpec on hybrid models."
++            "Input streaming is not supported with speculative method "
++            f"{spec_config.method!r} on hybrid models."
 +        )
 +
 +
- STARTUP_POLL_PERIOD_MS = 10000
- ROCM_ENGINE_PROCESS_SHUTDOWN_TIMEOUT_S = 15.0
- 
+ def get_engine_process_shutdown_timeout(
+     request_timeout: float | None,
+     process_timeout: float | None,
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py
 new file mode 100644
-index 0000000..e69de29
+index 000000000..e69de29bb
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
 new file mode 100644
-index 0000000..c587d07
+index 000000000..f3526a96e
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/checkpoint.py
 @@ -0,0 +1,195 @@
@@ -2162,11 +2356,11 @@ index 0000000..c587d07
 +import json
 +import math
 +import os
-+import re
 +from dataclasses import dataclass
 +
 +import huggingface_hub
 +import msgspec
++import regex as re
 +import torch
 +from huggingface_hub.errors import (
 +    HfHubHTTPError,
@@ -2345,10 +2539,10 @@ index 0000000..c587d07
 +    )
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py
 new file mode 100644
-index 0000000..31f0d67
+index 000000000..a38b10bb8
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,269 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import copy
@@ -2381,6 +2575,8 @@ index 0000000..31f0d67
 +    uses_target_hidden_states = True
 +    parallel_drafting = True
 +    supports_draft_weight_updates = False
++    # The next chunk would read the recurrent state of an earlier token.
++    supports_hybrid_input_streaming = False
 +
 +    @classmethod
 +    def configure(cls, spec: "SpeculativeConfig") -> None:
@@ -2535,6 +2731,10 @@ index 0000000..31f0d67
 +            ),
 +            (model_config.supports_multimodal_inputs, "set --language-model-only"),
 +            (
++                vllm_config.load_config.load_format == "dummy",
++                "remove --load-format dummy: the adapter is checked against the target",
++            ),
++            (
 +                parallel_config.world_size_across_dp != 1,
 +                (
 +                    "use one GPU: set the tensor, pipeline, data and context parallel "
@@ -2546,6 +2746,14 @@ index 0000000..31f0d67
 +                (
 +                    "raise --max-num-scheduled-tokens and --max-num-batched-tokens to "
 +                    f"allow {min_budget} tokens per step (got {step_budget})"
++                ),
++            ),
++            (
++                # The scheduler would clip a one-token step below its draft rows.
++                0 < scheduler_config.long_prefill_token_threshold < min_budget,
++                (
++                    "remove --long-prefill-token-threshold or raise it to at least "
++                    f"{min_budget}"
 +                ),
 +            ),
 +            (parallel_config.use_ubatching, "remove --enable-dbo and --ubatch-size"),
@@ -2606,7 +2814,7 @@ index 0000000..31f0d67
 +        return [self.adapter_config.draft_start_layer]
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py
 new file mode 100644
-index 0000000..b7da1cf
+index 000000000..b7da1cf1d
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py
 @@ -0,0 +1,139 @@
@@ -2751,7 +2959,7 @@ index 0000000..b7da1cf
 +                )
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py
 new file mode 100644
-index 0000000..55bac92
+index 000000000..55bac924d
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py
 @@ -0,0 +1,220 @@
@@ -2977,7 +3185,7 @@ index 0000000..55bac92
 +        return candidates.gather(2, torch.stack(chain, dim=1)).squeeze(-1)
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py
 new file mode 100644
-index 0000000..0fb6456
+index 000000000..0fb6456c9
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py
 @@ -0,0 +1,172 @@
@@ -3155,10 +3363,10 @@ index 0000000..0fb6456
 +    return draft
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/speculator.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/speculator.py
 new file mode 100644
-index 0000000..6facd07
+index 000000000..9bffaa4e5
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/speculator.py
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,414 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +from typing import Any
@@ -3276,7 +3484,7 @@ index 0000000..6facd07
 +        assert supports_eagle3(target_model)
 +        # The residual entering the first draft layer is the pass's start state.
 +        target_model.set_aux_hidden_state_layers((first,))
-+        self._draft_layer_names = {
++        self._attn_layer_names = {
 +            name
 +            for name in target_attn_layer_names
 +            if extract_layer_index(name) >= first
@@ -3299,6 +3507,10 @@ index 0000000..6facd07
 +        )
 +        return JumpSpecModel(draft_layers, head)
 +
++    @property
++    def attn_layer_names(self) -> set[str]:
++        return self._attn_layer_names
++
 +    def set_attn(
 +        self,
 +        model_state: ModelState,
@@ -3307,7 +3519,6 @@ index 0000000..6facd07
 +        target_input_buffers: InputBuffers,
 +        target_attn_groups: list[list[AttentionGroup]],
 +        kernel_block_sizes: list[int],
-+        attn_layer_names: set[str] | None = None,
 +    ) -> None:
 +        super().set_attn(
 +            model_state,
@@ -3316,7 +3527,6 @@ index 0000000..6facd07
 +            target_input_buffers,
 +            target_attn_groups,
 +            kernel_block_sizes,
-+            attn_layer_names=self._draft_layer_names,
 +        )
 +        is_recurrent = {
 +            gid: isinstance(groups[0].kv_cache_spec, MambaSpec)
@@ -3572,7 +3782,7 @@ index 0000000..6facd07
 +    }
 +    return {name: converted.get(id(m), m) for name, m in attn_metadata.items()}
 diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
-index f4c5a74..7962ce5 100644
+index ef386ffd6..7c12148a3 100644
 --- a/vllm/v1/worker/gpu/spec_decode/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
 @@ -37,7 +37,10 @@ from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
@@ -3587,31 +3797,29 @@ index f4c5a74..7962ce5 100644
  from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
  from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
  from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
-@@ -416,7 +419,10 @@ class DraftModelSpeculator(BaseSpeculator):
-         target_input_buffers: InputBuffers,
-         target_attn_groups: list[list[AttentionGroup]],
-         kernel_block_sizes: list[int],
-+        attn_layer_names: set[str] | None = None,
-     ) -> None:
-+        """`attn_layer_names` are the layers the draft pass runs, given by
-+        speculators that draft with target layers. Default: the draft's own."""
-         self.model_state = model_state
-         self.kv_cache_config = kv_cache_config
-         # The engine resolves this after the draft copied the target's config.
-@@ -429,7 +435,11 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -396,6 +399,12 @@ class DraftModelSpeculator(BaseSpeculator):
+                 num_unpadded_tokens,
+             )
+ 
++    @property
++    def attn_layer_names(self) -> set[str]:
++        """The layers the draft pass runs. Overridden by speculators that draft
++        with target layers."""
++        return self.draft_attn_layer_names
++
+     @property
+     def attn_vllm_config(self) -> VllmConfig:
+         """Config for the draft's attention metadata builders. Overridden by
+@@ -432,7 +441,7 @@ class DraftModelSpeculator(BaseSpeculator):
              kv_cache_config,
              self.attn_vllm_config,
              self.device,
 -            active_layer_names=self.draft_attn_layer_names,
-+            active_layer_names=(
-+                self.draft_attn_layer_names
-+                if attn_layer_names is None
-+                else attn_layer_names
-+            ),
++            active_layer_names=self.attn_layer_names,
              kernel_block_sizes=kernel_block_sizes,
              no_attn_metadata_layer_names=(
                  self.draft_attn_layer_names
-@@ -508,6 +518,7 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -511,6 +520,7 @@ class DraftModelSpeculator(BaseSpeculator):
          causal: bool | Mapping[int, bool] = True,
          dcp_local_seq_lens: torch.Tensor | None = None,
          slot_mappings: torch.Tensor | None = None,
@@ -3619,7 +3827,7 @@ index f4c5a74..7962ce5 100644
      ) -> dict[str, Any] | None:
          num_reqs_padded = batch_desc.num_reqs or num_reqs
          # A FULL graph replays a captured shape whose padded requests each hold
-@@ -578,6 +589,7 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -581,6 +591,7 @@ class DraftModelSpeculator(BaseSpeculator):
              seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
              positions=self.input_buffers.positions[:num_tokens],
              is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
@@ -3627,7 +3835,7 @@ index f4c5a74..7962ce5 100644
          )
          return attn_metadata
  
-@@ -800,6 +812,7 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -803,6 +814,7 @@ class DraftModelSpeculator(BaseSpeculator):
          step: int,
          causal: bool | Mapping[int, bool] = True,
          dcp_local_seq_lens: torch.Tensor | None = None,
@@ -3635,7 +3843,7 @@ index f4c5a74..7962ce5 100644
      ) -> dict[str, Any] | None:
          query_start_loc_np = self.arange_np[: num_reqs + 1] * num_query_per_req
          return self._build_attn_metadata(
-@@ -810,6 +823,7 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -813,6 +825,7 @@ class DraftModelSpeculator(BaseSpeculator):
              step=step,
              causal=causal,
              dcp_local_seq_lens=dcp_local_seq_lens,
@@ -3644,20 +3852,23 @@ index f4c5a74..7962ce5 100644
  
      def _update_draft_decode_metadata(
 diff --git a/vllm/v1/worker/gpu/spec_decode/speculator_config.py b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
-index aa43148..5b7f106 100644
+index dcb948a8b..b18836aee 100644
 --- a/vllm/v1/worker/gpu/spec_decode/speculator_config.py
 +++ b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
-@@ -65,6 +65,9 @@ class SpeculatorConfig:
+@@ -65,6 +65,12 @@ class SpeculatorConfig:
      # Runs the draft steps after the first as one-token decodes, with FULL graphs.
      one_token_draft_decodes: ClassVar[bool] = False
  
 +    # The draft model's weights can be updated in place by weight transfer.
 +    supports_draft_weight_updates: ClassVar[bool] = True
 +
++    # Prompts that arrive in chunks, on a target with recurrent state.
++    supports_hybrid_input_streaming: ClassVar[bool] = True
++
      supports_watermarking: ClassVar[bool] = False
      # Prefill context parallelism.
      supports_pcp: ClassVar[bool] = False
-@@ -403,6 +406,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
+@@ -404,6 +410,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
      "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
      "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
      "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
@@ -3666,24 +3877,43 @@ index aa43148..5b7f106 100644
          "single_forward.config", "SingleForwardSpeculatorConfig"
      ),
 diff --git a/vllm/v1/worker/gpu/warmup.py b/vllm/v1/worker/gpu/warmup.py
-index bd0ad11..16a6950 100644
+index bd0ad11c0..2719ed7f3 100644
 --- a/vllm/v1/worker/gpu/warmup.py
 +++ b/vllm/v1/worker/gpu/warmup.py
-@@ -278,7 +278,12 @@ def run_mixed_prefill_decode_warmup(
+@@ -150,6 +150,14 @@ def _cap_num_warmup_reqs(
+     )
+ 
+ 
++def max_num_step_reqs(model_runner: GPUModelRunner) -> int:
++    """The most requests the scheduler admits into one step."""
++    max_num_active_seqs = model_runner.scheduler_config.max_num_active_seqs
++    if max_num_active_seqs is None:
++        return model_runner.max_num_reqs
++    return min(model_runner.max_num_reqs, max_num_active_seqs)
++
++
+ def _run_step(
+     worker_execute_model: Callable[[SchedulerOutput], Any],
+     worker_sample_tokens: Callable[[GrammarOutput | None], Any] | None,
+@@ -271,14 +279,15 @@ def run_mixed_prefill_decode_warmup(
+     requesting prompt_logprobs on the prefill requests.
+ 
+     Prefill tokens beyond what one request can hold (max_model_len - 1) are
+-    split across further prefill requests, up to max_num_reqs. If
++    split across further prefill requests, up to max_num_step_reqs. If
+     spread_prefills, as many prefill requests as the scheduler would admit
+     hold a token each and the rest of the tokens fill the first ones; the step
+     is skipped unless that is more requests than num_tokens splits into. If
      prefill_only_fallback, the prefills run alone when request slots rather
      than tokens limit them, including on a runner limited to one request.
      """
 -    with_decode = model_runner.max_num_reqs >= 2
-+    # The scheduler admits at most max_num_active_seqs requests into a step.
-+    max_num_reqs = model_runner.max_num_reqs
-+    max_num_active_seqs = model_runner.scheduler_config.max_num_active_seqs
-+    if max_num_active_seqs is not None:
-+        max_num_reqs = min(max_num_reqs, max_num_active_seqs)
++    max_num_reqs = max_num_step_reqs(model_runner)
 +    with_decode = max_num_reqs >= 2
      if model_runner.is_pooling_model or not (with_decode or prefill_only_fallback):
          return False
  
-@@ -288,12 +293,7 @@ def run_mixed_prefill_decode_warmup(
+@@ -288,12 +297,7 @@ def run_mixed_prefill_decode_warmup(
      num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
      decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
      num_draft_slots = _num_draft_slots(model_runner)
@@ -3697,10 +3927,10 @@ index bd0ad11..16a6950 100644
          if num_requested <= cdiv(num_tokens, max_prefill_len):
              return False
 diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
-index 4715c94..e85e554 100644
+index 6ec9388c3..0e361ec85 100644
 --- a/vllm/v1/worker/gpu_worker.py
 +++ b/vllm/v1/worker/gpu_worker.py
-@@ -1489,6 +1489,8 @@ class Worker(WorkerBase):
+@@ -1495,6 +1495,8 @@ class Worker(WorkerBase):
              engine is not None
              and engine.supports_draft_weight_update
              and self.get_resident_draft_model() is not None
@@ -3709,7 +3939,7 @@ index 4715c94..e85e554 100644
          )
  
      def _set_draft_weight_update_target(self) -> None:
-@@ -1506,6 +1508,13 @@ class Worker(WorkerBase):
+@@ -1512,6 +1514,13 @@ class Worker(WorkerBase):
                  "Draft model weight update requested, but no draft model "
                  "config is configured."
              )
@@ -3724,7 +3954,7 @@ index 4715c94..e85e554 100644
          self.weight_transfer_engine.set_weight_update_target(
              draft_model, speculative_config.draft_model_config
 diff --git a/vllm/v1/worker/weight_checker.py b/vllm/v1/worker/weight_checker.py
-index 4ad5e33..8e9d495 100644
+index 4ad5e338a..8e9d4951b 100644
 --- a/vllm/v1/worker/weight_checker.py
 +++ b/vllm/v1/worker/weight_checker.py
 @@ -25,6 +25,9 @@ def weight_checker_conflict(

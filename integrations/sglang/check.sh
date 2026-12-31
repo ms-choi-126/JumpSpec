@@ -8,7 +8,7 @@
 #              toolkit and an NVIDIA GPU.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-BASE=66c73aedf5a377331a89a5c903868017a74d2094
+BASE=6d2687286bc534a8ad12d86f8761127c9175712b
 DIR=${SGLANG_DIR:-$PWD/sglang-jumpspec-install}
 OWNER="$DIR/.jumpspec-install"          # first line: base commit and patch; "patched" and "installed" follow
 WANT="$BASE $(git hash-object "$HERE/jumpspec.patch")"

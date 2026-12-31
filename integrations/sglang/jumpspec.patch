@@ -1,5 +1,5 @@
 diff --git a/docs/docs/advanced_features/server_arguments.mdx b/docs/docs/advanced_features/server_arguments.mdx
-index 8aa66d71..1041d5bb 100644
+index 48de7d77bf..121f64c90c 100644
 --- a/docs/docs/advanced_features/server_arguments.mdx
 +++ b/docs/docs/advanced_features/server_arguments.mdx
 @@ -1825,7 +1825,13 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
@@ -17,10 +17,31 @@ index 8aa66d71..1041d5bb 100644
      </tr>
          <tr>
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-clover-accept-rule`</td>
+@@ -1859,7 +1865,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
+     </tr>
+         <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-draft-model-revision`</td>
+-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The specific draft model version to use. It can be a branch name, a tag name, or a commit id. If unspecified, will use the default version.</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The specific version of the draft model or JumpSpec adapter to use. It can be a branch name, a tag name, or a commit id. If unspecified, will use the default version.</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
+     </tr>
 diff --git a/docs/docs/advanced_features/speculative_decoding.mdx b/docs/docs/advanced_features/speculative_decoding.mdx
-index cbedb966..ea91f2be 100644
+index cbedb966c2..70abb8affb 100644
 --- a/docs/docs/advanced_features/speculative_decoding.mdx
 +++ b/docs/docs/advanced_features/speculative_decoding.mdx
+@@ -1,9 +1,9 @@
+ ---
+ title: "Speculative Decoding"
+ metatags:
+-    description: "SGLang speculative decoding: EAGLE-2/EAGLE-3, MTP, UNO, DFLASH, CLOVER, draft model configuration, and overlap-scheduler guidance."
++    description: "SGLang speculative decoding: EAGLE-2/EAGLE-3, MTP, UNO, JUMPSPEC, DFLASH, CLOVER, draft model configuration, and overlap-scheduler guidance."
+ ---
+-SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3, MTP, UNO, DFLASH, CLOVER, classic draft-model decoding, and an NGRAM-based variant. Our implementation aims to maximize speed and efficiency and is considered to be among the fastest in open-source LLM engines.
++SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3, MTP, UNO, JUMPSPEC, DFLASH, CLOVER, classic draft-model decoding, and an NGRAM-based variant. Our implementation aims to maximize speed and efficiency and is considered to be among the fastest in open-source LLM engines.
+ 
+ ## Summary
+ 
 @@ -17,6 +17,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
  - [Block verification](#block-verification)
  - [Multi Token Prediction](#multi-token-prediction)
@@ -51,7 +72,7 @@ index cbedb966..ea91f2be 100644
  <tr>
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>DFLASH</td>
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash draft model (linear block verification)</td>
-@@ -590,6 +599,34 @@ print(response.choices[0].message.content)
+@@ -590,6 +599,36 @@ print(response.choices[0].message.content)
  
  ---
  
@@ -59,34 +80,45 @@ index cbedb966..ea91f2be 100644
 +
 +JumpSpec drafts with the target model's own final layers. Verification already computes the hidden state that enters those layers for every token. JumpSpec starts a block of draft tokens from the state of the last accepted token, runs only the final layers with a trained LoRA adapter, and proposes the whole block in one pass. A small head then rescores the top candidates so that neighboring draft tokens fit together. Verification uses the unmodified target model.
 +
-+The adapter fixes the first draft layer and the block size, so the only required option is its path:
++The adapter fixes the first draft layer and the block size, so the only required option is its path, a local folder or a Hugging Face repo ID. `--speculative-draft-model-revision` selects a revision of the repo.
 +
 +```bash Command
 +sglang serve \
 +    --model-path Qwen/Qwen3.8-27B \
 +    --speculative-algorithm JUMPSPEC \
-+    --jumpspec-adapter-path "$JUMPSPEC_ADAPTER_PATH" \
++    --jumpspec-adapter-path furiosa-ai/Qwen3.8-27B-JumpSpec \
 +    --host 0.0.0.0 \
 +    --port 30000
 +```
 +
 +The server drafts the full trained block by default. Set a smaller `--speculative-num-steps` to draft fewer tokens per round, which can help at large batch sizes.
 +
-+On a hybrid target such as Qwen3.8-27B, each running request holds up to 5 slots of the Mamba state cache, and the automatic cache size can limit concurrency. If the startup log reports `max_running_requests` capped by the Mamba state cache, set `--max-mamba-cache-size` to 5 times the concurrency you need. On one 80 GB GPU, `--mem-fraction-static 0.9 --max-mamba-cache-size 80` serves 16 concurrent requests.
++On a hybrid target such as Qwen3.8-27B, each running request needs up to 5 slots of the Mamba state cache, with or without speculation. With speculation, the automatic split also sets memory aside for verification and leaves fewer slots, which can limit concurrency on small GPUs. If the startup log reports `max_running_requests` capped by the mamba state cache, raise `--mamba-full-memory-ratio` or set `--max-mamba-cache-size` to 5 times the concurrency you need. On one 80 GB GPU, `--mem-fraction-static 0.9 --max-mamba-cache-size 80` serves 16 concurrent requests.
 +
 +### Key requirements and limitations
 +
-+- Use an adapter trained for the exact target checkpoint. The server refuses an adapter whose stored token codes do not match the target's LM head. Supported architectures are `Qwen3ForCausalLM` and `Qwen3_5ForConditionalGeneration`, unquantized in bfloat16.
-+- JumpSpec requires CUDA and tensor and pipeline parallel sizes of 1. DP attention, PD disaggregation, LoRA serving, ReplaySSM, returned hidden states, `--model-impl transformers`, and the `torch_native` attention backend are not supported.
++- Use an adapter trained for the exact target checkpoint. At launch, the server refuses an adapter whose layer count, hidden size, or stored token codes do not match the target. The codes identify the LM head only, and they are not compared again after a weight update.
++- Supported architectures are `Qwen3ForCausalLM` and `Qwen3_5ForConditionalGeneration`, unquantized in bfloat16.
++- JumpSpec requires CUDA and tensor and pipeline parallel sizes of 1. DP attention, PD disaggregation, LoRA serving, CPU offloading, two-batch overlap, `--enable-torch-compile`, ReplaySSM, returned hidden states, `--model-impl transformers`, and the `torch_native` attention backend are not supported. The server refuses to start with any of them.
++- Drafts are greedy and acceptance is exact, so accept thresholds below 1.0, `--speculative-adaptive`, and `--speculative-use-rejection-sampling` are refused.
 +- Prefill runs without a CUDA graph, and mixed chunked prefill is disabled.
-+- `min_p` is not supported, as with the other speculative algorithms.
++- Requests with `min_p` or `bidir_prefix_len` are refused.
 +
 +---
 +
  ## DFlash Decoding
  
  SGLang also supports **DFLASH** speculative decoding using a dedicated draft model checkpoint. Compared with EAGLE-style tree verification, DFLASH verifies a linear draft block and is configured around a block size / draft window. This path is useful when the target model has a matching DFlash draft checkpoint, such as `meta-llama/Llama-3.1-8B-Instruct` with `z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat`.
-@@ -1267,7 +1304,7 @@ Below is a comprehensive list of all speculative decoding parameters available i
+@@ -1233,7 +1272,7 @@ When the draft model has MoE layers, `--speculative-moe-runner-backend` and `--s
+ | EAGLE, EAGLE3 (including MTP checkpoints run with `EAGLE`), FROZEN_KV_MTP, STANDALONE | `--speculative-moe-runner-backend` | `--speculative-moe-a2a-backend` |
+ | Multi-layer EAGLE (`--enable-multi-layer-eagle`, enabled automatically for some models such as MiMo-V2 and Step-3.5) | `--speculative-moe-runner-backend` | the target's `--moe-a2a-backend`; `--speculative-moe-a2a-backend` does not apply |
+ | DFLASH, DSPARK (including Inkling2 MTP drafts) | the target's | the target's |
+-| NGRAM, UNO, DFLY, CLOVER | no draft model | no draft model |
++| NGRAM, UNO, DFLY, CLOVER, JUMPSPEC | no draft model | no draft model |
+ 
+ For the entries above that use a `--speculative-moe-*` flag, an unset flag gives the draft the target's resolved value, with these exceptions: a `flashinfer_megamoe` target runner gives the draft `flashinfer_trtllm` (draft layers are usually unquantized), a `lora_*` target runner gives the draft `auto` (the draft carries no adapters), and a `flashinfer_megamoe` target all-to-all gives the draft `none`. Entries that use the target's backend keep the target's choice unchanged, with none of these exceptions. Some model defaults set the draft's backends themselves, and DSpark with DP attention requires the draft all-to-all to equal the target's.
+ 
+@@ -1267,7 +1306,7 @@ Below is a comprehensive list of all speculative decoding parameters available i
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-algorithm"}</code></td>
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
@@ -95,7 +127,7 @@ index cbedb966..ea91f2be 100644
      </tr>
      <tr>
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-draft-model-path"}</code></td>
-@@ -1281,6 +1318,12 @@ Below is a comprehensive list of all speculative decoding parameters available i
+@@ -1281,11 +1320,17 @@ Below is a comprehensive list of all speculative decoding parameters available i
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>UNO-only path or Hugging Face repository for the draft LoRA checkpoint</td>
      </tr>
@@ -108,19 +140,51 @@ index cbedb966..ea91f2be 100644
      <tr>
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-draft-model-revision"}</code></td>
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
+-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Specific revision/commit of the draft model (<code>{"\"main\""}</code> is auto-used when draft path is set and revision is omitted)</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Specific revision/commit of the draft model or JumpSpec adapter (<code>{"\"main\""}</code> is auto-used when draft path is set and revision is omitted)</td>
+     </tr>
+     <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-draft-load-format"}</code></td>
+diff --git a/docs/docs/supported-models/decision_models.mdx b/docs/docs/supported-models/decision_models.mdx
+index 3dbfdcc3bd..47c0a2173d 100644
+--- a/docs/docs/supported-models/decision_models.mdx
++++ b/docs/docs/supported-models/decision_models.mdx
+@@ -394,7 +394,7 @@ probs = dict(zip(choices, [w / sum(weights) for w in weights]))
+ print(probs)
+ ```
+ 
+-Questions over the same state share its KV cache: a finished request keeps the KV of its whole state block, and the radix cache reuses a state block only when it matches in full, so send the same `state_ids` and the same `bidir_prefix_len` for every question, and keep the prompt inside `--chunked-prefill-size`, because a block-bidirectional prompt is never split across chunks. Where the server cuts chunks on a fixed alignment, the prompt must also fit `--chunked-prefill-size` rounded down to it. A prompt the empty KV pool cannot hold whole is refused, and on a PD prefill server so is one it cannot hold beside the handoff token. Under PD disaggregation, a router in front of the servers must forward `bidir_prefix_len`: the sglang-router PD router drops it and serves the request causally, even with an invalid boundary. The decode server omits the label logprobs (`token_ids_logprob`) and the in-tree `sgl-router` PD path merges only `input_token_logprobs` into the decode response, so PD clients read the labels from the prefill server's response. A PD decode server that would rebootstrap a retracted bidir request, as a pause in retract mode does, aborts it with a retryable 503. On a hybrid checkpoint, a state-only prefill (`len(prompt) == bidir_prefix_len` with `max_new_tokens == 0`) caches the GDN state directly at `bidir_prefix_len` for any length under `--mamba-radix-cache-strategy no_buffer`, and under extra-buffer tracking (`extra_buffer` or `extra_buffer_lazy`) once the state reaches at least one prefill checkpoint grid (64 tokens by default, with speculative decoding disabled for off-grid lengths; shorter states keep full-attention KV only), while requests that also carry question tokens keep full-attention KV only (no GDN state) under `no_buffer`, and under extra-buffer tracking cache GDN state on that grid inside the state block so a warm hit recomputes less than one grid of state tokens (at most 63 by default) before the question, or resumes from an earlier checkpoint or the start when evicted. Decode and speculative verify steps keep the cached state-block GDN checkpoint intact. When prefill CUDA graphs are enabled, batches prefilling a `bidir_prefix_len` request run eagerly while causal batches and decode steps keep using captured graphs. `bidir_prefix_len` is refused with another attention backend, with `--page-size` above 1, with a positive sliding window (except on an all-full-attention `BeamForCausalLM`), chunked-local attention, sliding-window KV pools from a model or speculative draft, or `IQuestLoopCoder`, `JetNemotron`, and `JetVLM` models, with MiniMax-M3 sparse attention models, with non-causal, bidirectional-decoder, non-generation, encoder-decoder, or `--dllm-algorithm` models (such as `PPLX-Decider-v1.1-27B` and `HrmText`), with FlexKV (`--enable-flexkv` or `--radix-cache-backend flexkv`), with LMCache (`--enable-lmcache`), with EAGLE/NEXTN speculative decoding (`EAGLE`, `EAGLE3`, `NEXTN`, `FROZEN_KV_MTP`), with `--enable-deterministic-inference`, with DCP, with `--enable-two-batch-overlap`, through the Rust HTTP frontend (`SGLANG_RUST_SERVER=1`), with legacy `session_params`, with `input_embeds`, and with multimodal input. A prompt that `--allow-auto-truncate` would cut is refused without truncation. With parallel sampling (`n > 1`), pass `bidir_prefix_len` as a scalar or omit it, because per-prompt lists are rejected. `/v1/score`, `/v1/decisions`, and `/v1/systemone` do not take the field, and the example above reads the option-letter slot logprobs directly from the language-model head (uncalibrated `slot_lm` readout).
++Questions over the same state share its KV cache: a finished request keeps the KV of its whole state block, and the radix cache reuses a state block only when it matches in full, so send the same `state_ids` and the same `bidir_prefix_len` for every question, and keep the prompt inside `--chunked-prefill-size`, because a block-bidirectional prompt is never split across chunks. Where the server cuts chunks on a fixed alignment, the prompt must also fit `--chunked-prefill-size` rounded down to it. A prompt the empty KV pool cannot hold whole is refused, and on a PD prefill server so is one it cannot hold beside the handoff token. Under PD disaggregation, a router in front of the servers must forward `bidir_prefix_len`: the sglang-router PD router drops it and serves the request causally, even with an invalid boundary. The decode server omits the label logprobs (`token_ids_logprob`) and the in-tree `sgl-router` PD path merges only `input_token_logprobs` into the decode response, so PD clients read the labels from the prefill server's response. A PD decode server that would rebootstrap a retracted bidir request, as a pause in retract mode does, aborts it with a retryable 503. On a hybrid checkpoint, a state-only prefill (`len(prompt) == bidir_prefix_len` with `max_new_tokens == 0`) caches the GDN state directly at `bidir_prefix_len` for any length under `--mamba-radix-cache-strategy no_buffer`, and under extra-buffer tracking (`extra_buffer` or `extra_buffer_lazy`) once the state reaches at least one prefill checkpoint grid (64 tokens by default, with speculative decoding disabled for off-grid lengths; shorter states keep full-attention KV only), while requests that also carry question tokens keep full-attention KV only (no GDN state) under `no_buffer`, and under extra-buffer tracking cache GDN state on that grid inside the state block so a warm hit recomputes less than one grid of state tokens (at most 63 by default) before the question, or resumes from an earlier checkpoint or the start when evicted. Decode and speculative verify steps keep the cached state-block GDN checkpoint intact. When prefill CUDA graphs are enabled, batches prefilling a `bidir_prefix_len` request run eagerly while causal batches and decode steps keep using captured graphs. `bidir_prefix_len` is refused with another attention backend, with `--page-size` above 1, with a positive sliding window (except on an all-full-attention `BeamForCausalLM`), chunked-local attention, sliding-window KV pools from a model or speculative draft, or `IQuestLoopCoder`, `JetNemotron`, and `JetVLM` models, with MiniMax-M3 sparse attention models, with non-causal, bidirectional-decoder, non-generation, encoder-decoder, or `--dllm-algorithm` models (such as `PPLX-Decider-v1.1-27B` and `HrmText`), with FlexKV (`--enable-flexkv` or `--radix-cache-backend flexkv`), with LMCache (`--enable-lmcache`), with EAGLE/NEXTN speculative decoding (`EAGLE`, `EAGLE3`, `NEXTN`, `FROZEN_KV_MTP`) or JUMPSPEC, with `--enable-deterministic-inference`, with DCP, with `--enable-two-batch-overlap`, through the Rust HTTP frontend (`SGLANG_RUST_SERVER=1`), with legacy `session_params`, with `input_embeds`, and with multimodal input. A prompt that `--allow-auto-truncate` would cut is refused without truncation. With parallel sampling (`n > 1`), pass `bidir_prefix_len` as a scalar or omit it, because per-prompt lists are rejected. `/v1/score`, `/v1/decisions`, and `/v1/systemone` do not take the field, and the example above reads the option-letter slot logprobs directly from the language-model head (uncalibrated `slot_lm` readout).
+ 
+ ## System One compatible API
+ 
+diff --git a/python/sglang/srt/arg_groups/auto_kv_sizing.py b/python/sglang/srt/arg_groups/auto_kv_sizing.py
+index 4820ec78c2..8ff52e9fbe 100644
+--- a/python/sglang/srt/arg_groups/auto_kv_sizing.py
++++ b/python/sglang/srt/arg_groups/auto_kv_sizing.py
+@@ -235,6 +235,8 @@ def _static_capability_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
+         )
+     ):
+         return "the speculative step cannot be measured with PP, unified memory or UNO with DP attention"
++    if spec.is_jumpspec():
++        return "JUMPSPEC turns off the prefill CUDA graphs"
+     return None
+ 
+ 
 diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
-index e67e0463..9764ce80 100644
+index 0d5da7a02f..7856d10e49 100644
 --- a/python/sglang/srt/arg_groups/field_order.py
 +++ b/python/sglang/srt/arg_groups/field_order.py
-@@ -647,5 +647,6 @@ POSITIONAL_FIELD_ORDER = (
-     "hicache_mamba_dtype",
+@@ -648,5 +648,6 @@ POSITIONAL_FIELD_ORDER = (
      "elastic_ep_live_scale",
      "model_forward_backend",
+     "hicache_mamba_size",
 +    "jumpspec_adapter_path",
  )
  # fmt: on
 diff --git a/python/sglang/srt/arg_groups/fields/spec.py b/python/sglang/srt/arg_groups/fields/spec.py
-index 35c168d8..c388ccda 100644
+index 8d8d9954b8..82dd361e2c 100644
 --- a/python/sglang/srt/arg_groups/fields/spec.py
 +++ b/python/sglang/srt/arg_groups/fields/spec.py
 @@ -31,7 +31,7 @@ class Spec(msgspec.Struct):
@@ -143,8 +207,17 @@ index 35c168d8..c388ccda 100644
      speculative_draft_model_path: A[
          Optional[str],
          Arg(
+@@ -63,7 +67,7 @@ class Spec(msgspec.Struct):
+     ] = "rs+rsv"
+     speculative_draft_model_revision: A[
+         Optional[str],
+-        "The specific draft model version to use. It can be a branch name, a tag name, or a commit id. If unspecified, will use the default version.",
++        "The specific version of the draft model or JumpSpec adapter to use. It can be a branch name, a tag name, or a commit id. If unspecified, will use the default version.",
+     ] = None
+     speculative_draft_load_format: A[
+         Optional[str],
 diff --git a/python/sglang/srt/arg_groups/model_override_base.py b/python/sglang/srt/arg_groups/model_override_base.py
-index 3b6fe9d3..74f72f25 100644
+index 3b6fe9d3df..74f72f254b 100644
 --- a/python/sglang/srt/arg_groups/model_override_base.py
 +++ b/python/sglang/srt/arg_groups/model_override_base.py
 @@ -334,10 +334,13 @@ def mamba_decode_tracking_of(cfg: Any) -> bool:
@@ -164,10 +237,10 @@ index 3b6fe9d3..74f72f25 100644
  
  # Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
 diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
-index 02719218..39276ca3 100644
+index ed08dcd7e8..3c6e037925 100644
 --- a/python/sglang/srt/managers/req.py
 +++ b/python/sglang/srt/managers/req.py
-@@ -108,6 +108,10 @@ if TYPE_CHECKING:
+@@ -109,6 +109,10 @@ if TYPE_CHECKING:
  
  logger = logging.getLogger(__name__)
  
@@ -178,7 +251,7 @@ index 02719218..39276ca3 100644
  # Consecutive refused host load-backs, with no device state to fall back on,
  # before a queued request matches from root and recomputes its prefix.
  LOAD_BACK_REFUSAL_LIMIT = 3
-@@ -1366,9 +1370,16 @@ class Req(ReqDllmMixin):
+@@ -1380,9 +1384,16 @@ class Req(ReqDllmMixin):
          return None
  
      def _stop_window_max_len(self) -> int:
@@ -198,7 +271,7 @@ index 02719218..39276ca3 100644
          )
  
      def _stop_window_tail_len(
-@@ -1460,25 +1471,45 @@ class Req(ReqDllmMixin):
+@@ -1474,25 +1485,45 @@ class Req(ReqDllmMixin):
          tail_len = self._stop_window_tail_len(total_len, new_len, start_idx)
          if tail_len <= 0:
              return None
@@ -250,7 +323,7 @@ index 02719218..39276ca3 100644
      def tail_str(self, new_accepted_len: int = 1) -> str:
          # Check stop strings and stop regex patterns together
          if (
-@@ -1490,7 +1521,8 @@ class Req(ReqDllmMixin):
+@@ -1504,7 +1535,8 @@ class Req(ReqDllmMixin):
          tail_len = self._stop_match_tail_len(new_accepted_len)
          if tail_len <= 0:
              return ""
@@ -260,7 +333,7 @@ index 02719218..39276ca3 100644
  
      def check_match_stop_str_prefix(self) -> bool:
          if not self.sampling_params.stop_strs:
-@@ -1558,125 +1590,99 @@ class Req(ReqDllmMixin):
+@@ -1572,125 +1604,99 @@ class Req(ReqDllmMixin):
          return False
  
      def _locate_str_stop_match(
@@ -458,7 +531,7 @@ index 02719218..39276ca3 100644
  
          return False
  
-@@ -1747,10 +1753,16 @@ class Req(ReqDllmMixin):
+@@ -1761,10 +1767,16 @@ class Req(ReqDllmMixin):
              self._cap_finished_len_at_max_new_tokens()
              return
  
@@ -479,7 +552,7 @@ index 02719218..39276ca3 100644
              return
  
 diff --git a/python/sglang/srt/managers/scheduler_components/internal_state.py b/python/sglang/srt/managers/scheduler_components/internal_state.py
-index 32ed5fb7..fa55cbf1 100644
+index 32ed5fb7a4..fa55cbf1cd 100644
 --- a/python/sglang/srt/managers/scheduler_components/internal_state.py
 +++ b/python/sglang/srt/managers/scheduler_components/internal_state.py
 @@ -263,6 +263,11 @@ class SchedulerInternalStateController:
@@ -495,7 +568,7 @@ index 32ed5fb7..fa55cbf1 100644
              raise UpdateRejected(
                  f"Updating {key} is rejected because {algorithm.name} watermarking requires "
 diff --git a/python/sglang/srt/managers/scheduler_components/output_streamer.py b/python/sglang/srt/managers/scheduler_components/output_streamer.py
-index 7c625dc4..a7b9ec82 100644
+index 7c625dc46c..a7b9ec82ba 100644
 --- a/python/sglang/srt/managers/scheduler_components/output_streamer.py
 +++ b/python/sglang/srt/managers/scheduler_components/output_streamer.py
 @@ -615,8 +615,12 @@ class _GenerationStreamAccumulator:
@@ -511,8 +584,21 @@ index 7c625dc4..a7b9ec82 100644
                  )
  
          if not should_output:
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index c4079f7d1a..155334ebd7 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2493,7 +2493,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         ).is_eagle():
+             # Non-hybrid EAGLE trees key by bigram: a P-token state has only P - 1 keys.
+             raise ValueError(
+-                "bidir_prefix_len cannot be combined with EAGLE/NEXTN "
++                "bidir_prefix_len cannot be combined with EAGLE/NEXTN/JUMPSPEC "
+                 "speculative decoding."
+             )
+         if obj.session_params is not None:
 diff --git a/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py b/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py
-index 4fa5d3d5..f956cf1f 100644
+index 4fa5d3d538..f956cf1f92 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py
 +++ b/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py
 @@ -144,6 +144,7 @@ def _resolve_eagle_aux_hidden_state(
@@ -524,7 +610,7 @@ index 4fa5d3d5..f956cf1f 100644
      ):
          return
 diff --git a/python/sglang/srt/platforms/cuda.py b/python/sglang/srt/platforms/cuda.py
-index 4c3864b0..fac84f5e 100644
+index 4c3864b029..fac84f5ec2 100644
 --- a/python/sglang/srt/platforms/cuda.py
 +++ b/python/sglang/srt/platforms/cuda.py
 @@ -123,6 +123,7 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
@@ -537,10 +623,10 @@ index 4c3864b0..fac84f5e 100644
      )
 diff --git a/python/sglang/srt/speculative/jumpspec_checkpoint.py b/python/sglang/srt/speculative/jumpspec_checkpoint.py
 new file mode 100644
-index 00000000..b09b2074
+index 0000000000..cefaf9a252
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_checkpoint.py
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,163 @@
 +"""On-disk format of a JumpSpec adapter.
 +
 +An adapter is a folder with ``jumpspec_config.json`` and ``model.safetensors``. It
@@ -667,9 +753,7 @@ index 00000000..b09b2074
 +                f"JumpSpec tensor {name} has shape {tuple(tensor.shape)}, "
 +                f"expected {shape}."
 +            )
-+        if not torch.isfinite(tensor).all():
-+            raise ValueError(f"JumpSpec tensor {name} has values that are not finite.")
-+        return tensor
++        return require_finite(name, tensor)
 +
 +    hidden = config.hidden_size
 +    slot_embed = take("slot_embed", config.block_size + 1, hidden)
@@ -708,10 +792,10 @@ index 00000000..b09b2074
 +    )
 diff --git a/python/sglang/srt/speculative/jumpspec_config.py b/python/sglang/srt/speculative/jumpspec_config.py
 new file mode 100644
-index 00000000..22d1b2a3
+index 0000000000..197db3b836
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_config.py
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,160 @@
 +"""Launch-time configuration of JumpSpec speculative decoding."""
 +
 +from __future__ import annotations
@@ -770,6 +854,8 @@ index 00000000..22d1b2a3
 +        )
 +
 +    num_steps = _resolve_num_steps(cfg, block_size=config.block_size)
++    if cfg.enable_mixed_chunk:
++        logger.warning("JUMPSPEC does not support mixed chunked prefill, disabling it.")
 +    declare_resolution(
 +        server_args,
 +        "configure_jumpspec",
@@ -789,7 +875,7 @@ index 00000000..22d1b2a3
 +    _declare_speculative_max_running_requests(server_args, "configure_jumpspec")
 +    logger.info(
 +        "JumpSpec drafts %d tokens per round with target layers %d-%d. "
-+        "Mixed chunked prefill and the prefill CUDA graph are off.",
++        "Prefill runs without a CUDA graph.",
 +        num_steps,
 +        config.draft_start_layer,
 +        config.num_hidden_layers - 1,
@@ -834,6 +920,9 @@ index 00000000..22d1b2a3
 +        "--speculative-eagle-topk > 1": cfg.speculative_eagle_topk not in (None, 1),
 +        "--speculative-adaptive": cfg.speculative_adaptive,
 +        "--speculative-use-rejection-sampling": cfg.speculative_use_rejection_sampling,
++        "--speculative-token-map": cfg.speculative_token_map is not None,
++        "--speculative-draft-kv-cache-dtype": cfg.speculative_draft_kv_cache_dtype
++        is not None,
 +        "speculative accept thresholds below 1.0": (
 +            cfg.speculative_accept_threshold_single,
 +            cfg.speculative_accept_threshold_acc,
@@ -847,18 +936,21 @@ index 00000000..22d1b2a3
 +            cfg.decode_attention_backend,
 +        ),
 +        "a quantized target": model_config.quantization is not None,
-+        f"{model_config.dtype} (only bfloat16)": model_config.dtype != torch.bfloat16,
-+        "tensor or pipeline parallelism": (cfg.tp_size, cfg.pp_size) != (1, 1),
++        f"{model_config.dtype} (set --dtype bfloat16)": model_config.dtype
++        != torch.bfloat16,
++        "--tp-size or --pp-size > 1": (cfg.tp_size, cfg.pp_size) != (1, 1),
 +        "--attn-cp-size > 1": cfg.attn_cp_size != 1,
 +        "--enable-multi-layer-eagle": cfg.enable_multi_layer_eagle,
-+        "DP attention": attn_dp_enabled_of(resolved_view(server_args)),
-+        "LoRA serving": bool(cfg.enable_lora or cfg.lora_paths),
-+        "PD disaggregation": cfg.disaggregation_mode != "null",
++        "--enable-dp-attention": attn_dp_enabled_of(resolved_view(server_args)),
++        "--enable-lora or --lora-paths": bool(cfg.enable_lora or cfg.lora_paths),
++        "--disaggregation-mode": cfg.disaggregation_mode != "null",
 +        "--enable-two-batch-overlap": cfg.enable_two_batch_overlap,
 +        "--enable-torch-compile": cfg.enable_torch_compile,
-+        "ReplaySSM": cfg.enable_linear_replayssm or cfg.enable_linear_replayssm_spec,
++        "--enable-linear-replayssm or --enable-linear-replayssm-spec": cfg.enable_linear_replayssm
++        or cfg.enable_linear_replayssm_spec,
 +        "--enable-return-hidden-states": cfg.enable_return_hidden_states,
-+        "layer offloading": cfg.cpu_offload_gb > 0 or cfg.offload_group_size > 0,
++        "--cpu-offload-gb or --offload-group-size": cfg.cpu_offload_gb > 0
++        or cfg.offload_group_size > 0,
 +        "--rl-on-policy-target": cfg.rl_on_policy_target is not None,
 +    }
 +    rejected = [name for name, is_set in unsupported.items() if is_set]
@@ -866,10 +958,10 @@ index 00000000..22d1b2a3
 +        raise ValueError(f"JUMPSPEC does not support {', '.join(rejected)}.")
 diff --git a/python/sglang/srt/speculative/jumpspec_head.py b/python/sglang/srt/speculative/jumpspec_head.py
 new file mode 100644
-index 00000000..71ccb8c1
+index 0000000000..56c1d7e41a
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_head.py
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,219 @@
 +# Copyright 2026 SGLang Team
 +# Licensed under the Apache License, Version 2.0.
 +# Portions Copyright (C) 2026 Tencent, Apache License, Version 2.0, modified.
@@ -926,11 +1018,8 @@ index 00000000..71ccb8c1
 +    mean: torch.Tensor,
 +    dtype: torch.dtype,
 +) -> torch.Tensor:
-+    """Unit-norm codes of the given LM-head rows in the whitened basis.
-+
-+    They depend only on the target's LM head, so the adapter stores the basis
-+    instead of ``vocab_size x rank`` values.
-+    """
++    """Unit-norm codes of the given LM-head rows in the whitened basis."""
++    # They follow from the LM head, so the adapter stores only the basis.
 +    device = lm_head.device
 +    directions = directions.to(device=device, dtype=torch.float64)
 +    root = values.to(device=device, dtype=torch.float64).sqrt()
@@ -983,8 +1072,13 @@ index 00000000..71ccb8c1
 +            "basis.check_tokens": (num_checks,),
 +            "basis.check_codes": (num_checks, rank),
 +        }
-+        if set(state) != set(shapes) | set(basis_shapes):
-+            raise ValueError(f"Unexpected JumpSpec head tensors: {sorted(state)}.")
++        expected = shapes.keys() | basis_shapes.keys()
++        if state.keys() != expected:
++            raise ValueError(
++                "JumpSpec head tensors do not match: missing "
++                f"{sorted(expected - state.keys())}, unexpected "
++                f"{sorted(state.keys() - expected)}."
++            )
 +        for name, shape in (shapes | basis_shapes).items():
 +            if tuple(state[name].shape) != shape:
 +                raise ValueError(
@@ -1013,8 +1107,8 @@ index 00000000..71ccb8c1
 +        )
 +
 +    def _check_target(self, *, tokens: torch.Tensor, codes: torch.Tensor) -> None:
-+        """The adapter stores the codes of some tokens. Another target of the same
-+        shape would only show as a low accept length."""
++        """Refuse a target whose LM head gives other codes than the adapter stores."""
++        # Another target of the same shape would only show as a low accept length.
 +        vocab_size = self._lm_head.shape[0]
 +        if not 0 <= tokens.min() <= tokens.max() < vocab_size:
 +            raise ValueError(
@@ -1027,7 +1121,8 @@ index 00000000..71ccb8c1
 +        if not gap <= _CODE_TOLERANCE:
 +            raise ValueError(
 +                "The JumpSpec adapter was trained for another target: its token codes "
-+                f"differ from this LM head's by up to {gap:.2g}."
++                f"differ from this LM head's by up to {gap:.2g}. Serve it with the "
++                "base_model_name_or_path in its jumpspec_config.json."
 +            )
 +
 +    def refresh_codes(self) -> None:
@@ -1036,8 +1131,7 @@ index 00000000..71ccb8c1
 +        )
 +
 +    def _candidates(self, logits: torch.Tensor) -> torch.Tensor:
-+        """Top-k ids per slot. Slot 0 of the list is the argmax even on ties, so
-+        an untrained head reproduces the greedy draft."""
++        """Top-k ids per slot, the argmax first even on ties."""
 +        candidates = logits.topk(self.top_k, dim=-1).indices
 +        best = logits.argmax(dim=-1, keepdim=True)
 +        position = (candidates == best).long().argmax(dim=-1, keepdim=True)
@@ -1089,7 +1183,7 @@ index 00000000..71ccb8c1
 +    return torch.cat(tokens, dim=1)
 diff --git a/python/sglang/srt/speculative/jumpspec_model.py b/python/sglang/srt/speculative/jumpspec_model.py
 new file mode 100644
-index 00000000..4ee03955
+index 0000000000..4ee0395502
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_model.py
 @@ -0,0 +1,386 @@
@@ -1481,10 +1575,10 @@ index 00000000..4ee03955
 +        return LogitsProcessorOutput(next_token_logits=None)
 diff --git a/python/sglang/srt/speculative/jumpspec_worker_v2.py b/python/sglang/srt/speculative/jumpspec_worker_v2.py
 new file mode 100644
-index 00000000..a51529d1
+index 0000000000..f136cd83dd
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_worker_v2.py
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,350 @@
 +"""JumpSpec worker: draft with the target's final layers, verify with EAGLE's chain verify.
 +
 +One decode round runs two target-shaped forwards over the same KV slots:
@@ -1722,8 +1816,8 @@ index 00000000..a51529d1
 +        return result
 +
 +    def _last_accept_state(self, accept_lens: torch.Tensor) -> torch.Tensor:
-+        """The state the last accept row had when it entered the draft layers.
-+        ``accept_lens`` counts the bonus token, so that row is ``accept_lens - 1``."""
++        """The state the last accept row had when it entered the draft layers."""
++        # accept_lens counts the bonus token, so that row is accept_lens - 1.
 +        first_rows = (
 +            torch.arange(accept_lens.shape[0], device=accept_lens.device)
 +            * self.speculative_num_draft_tokens
@@ -1734,8 +1828,8 @@ index 00000000..a51529d1
 +        self, *, bonus_tokens: torch.Tensor, start_state: torch.Tensor
 +    ) -> EagleDraftInput:
 +        batch_size = bonus_tokens.shape[0]
-+        # The overlap relay and batch merging carry topk_p / topk_index for every
-+        # EAGLE-style input; the draft pass does not read them.
++        # The overlap relay carries topk_p / topk_index for every EAGLE-style input;
++        # the draft pass does not read them.
 +        return EagleDraftInput(
 +            bonus_tokens=bonus_tokens,
 +            hidden_states=start_state,
@@ -1816,12 +1910,9 @@ index 00000000..a51529d1
 +
 +    @contextlib.contextmanager
 +    def _keep_conv_windows(self, batch: ScheduleBatch):
-+        """Undo the draft pass's writes to the committed conv windows.
-+
-+        A verify-shaped Gated DeltaNet pass shifts the conv window in place and relies
-+        on the commit after acceptance to set it again. The draft pass has no commit.
-+        The recurrent state is read-only in such a pass.
-+        """
++        """Undo the draft pass's writes to the committed conv windows."""
++        # A verify-shaped GDN pass shifts them in place for a later commit to set, and
++        # the draft pass has no commit. It only reads the recurrent state.
 +        if not self._draft_gdn_layers:
 +            yield
 +            return
@@ -1839,7 +1930,7 @@ index 00000000..a51529d1
 +            for conv, rows in zip(windows, saved, strict=True):
 +                conv.index_copy_(0, slots, rows)
 diff --git a/python/sglang/srt/speculative/spec_info.py b/python/sglang/srt/speculative/spec_info.py
-index 08dd58f7..199077d7 100644
+index 7d13bb4d5d..a1f49d401b 100644
 --- a/python/sglang/srt/speculative/spec_info.py
 +++ b/python/sglang/srt/speculative/spec_info.py
 @@ -61,6 +61,7 @@ class SpeculativeAlgorithm(Enum):
@@ -1909,7 +2000,7 @@ index 08dd58f7..199077d7 100644
              # V2 worker drives both overlap and non-overlap (scheduler runs it
              # synchronously when overlap is disabled), same as EAGLE.
 diff --git a/python/sglang/srt/speculative/spec_registry.py b/python/sglang/srt/speculative/spec_registry.py
-index 0e98bb3b..f25f3f5d 100644
+index 0e98bb3bbf..f25f3f5d88 100644
 --- a/python/sglang/srt/speculative/spec_registry.py
 +++ b/python/sglang/srt/speculative/spec_registry.py
 @@ -88,6 +88,9 @@ class CustomSpecAlgo:
@@ -1924,18 +2015,19 @@ index 0e98bb3b..f25f3f5d 100644
  
 diff --git a/test/registered/spec/jumpspec/test_jumpspec.py b/test/registered/spec/jumpspec/test_jumpspec.py
 new file mode 100644
-index 00000000..73ec651b
+index 0000000000..86a870cf7d
 --- /dev/null
 +++ b/test/registered/spec/jumpspec/test_jumpspec.py
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,165 @@
 +"""End-to-end JumpSpec decoding with draft and verify CUDA graphs.
 +
 +Greedy output must match autoregressive decoding, and a sampled batch must keep its
-+accept length, on the default attention backend and on one that takes a full tree mask.
++accept length. The dense target also runs on a backend that takes a full tree mask.
 +"""
 +
 +import os
 +import unittest
++from typing import NamedTuple
 +
 +import requests
 +
@@ -1949,28 +2041,43 @@ index 00000000..73ec651b
 +)
 +
 +register_cuda_ci(
-+    est_time=600,
++    est_time=410,
 +    stage="extra-a",
 +    runner_config="1-gpu-large",
 +)
 +
-+# A dense target and a hybrid one, whose recurrent state must survive the draft pass.
-+# Each variable names an adapter: a local folder or a Hub repository.
-+ADAPTERS = {
-+    "Qwen/Qwen3-4B": os.environ.get("SGLANG_TEST_JUMPSPEC_QWEN3_4B", ""),
-+    "Qwen/Qwen3.8-27B": os.environ.get("SGLANG_TEST_JUMPSPEC_QWEN3_8_27B", ""),
-+}
++
++class _Target(NamedTuple):
++    model: str
++    adapter: str
++    min_accept_length: float
++
++
++DENSE_TARGET = _Target(
++    model="Qwen/Qwen3-4B",
++    adapter=os.environ.get(
++        "SGLANG_TEST_JUMPSPEC_DENSE_ADAPTER", "furiosa-ai/Qwen3-4B-JumpSpec"
++    ),
++    min_accept_length=4.0,
++)
++# Its recurrent state must survive the draft pass.
++HYBRID_TARGET = _Target(
++    model="Qwen/Qwen3.8-27B",
++    adapter=os.environ.get(
++        "SGLANG_TEST_JUMPSPEC_HYBRID_ADAPTER", "furiosa-ai/Qwen3.8-27B-JumpSpec"
++    ),
++    min_accept_length=8.0,
++)
 +MAX_NEW_TOKENS = 128
-+# Verify and plain decode use different kernel shapes, so near-ties can flip late
-+# in a greedy sequence.
++# Both adapters draft blocks of 15, and a round adds one bonus token.
++MAX_TOKENS_PER_ROUND = 16
++# Verify and plain decode use different kernel shapes, so near-ties can flip.
 +PARITY_TOKENS = 32
-+# A loose lower bound on the tokens per verification.
-+MIN_ACCEPT_LENGTH = 2.0
++# Prompts whose greedy continuation has no near-ties on either target.
 +PROMPTS = (
-+    "Question: A robe takes 2 bolts of blue fiber and half that much white fiber. "
-+    "How many bolts in total does it take?\nAnswer:",
-+    "Write a Python function that returns the n-th Fibonacci number.\n",
-+    "Explain in three sentences why the sky is blue.\n",
++    "Count from 1 to 20: 1, 2, 3,",
++    "def binary_search(arr, target):\n    left, right = 0, len(arr) - 1\n",
++    "def gcd(a, b):\n    while b:\n",
 +)
 +
 +
@@ -2008,68 +2115,161 @@ index 00000000..73ec651b
 +        results = response.json()
 +        for result in results if isinstance(results, list) else [results]:
 +            num_tokens = sampling_params["max_new_tokens"]
++            self.assertEqual(result["meta_info"]["finish_reason"]["type"], "length")
 +            self.assertEqual(len(result["output_ids"]), num_tokens)
 +            self.assertEqual(result["meta_info"]["completion_tokens"], num_tokens)
 +        return results
 +
-+    def _greedy_tokens(self) -> list[list[int]]:
++    def _generate_greedy(self) -> list[dict]:
 +        # One request at a time, so both servers see the same prefill shapes.
 +        return [
-+            self._generate(prompt, temperature=0, max_new_tokens=PARITY_TOKENS)[
-+                "output_ids"
-+            ]
++            self._generate(prompt, temperature=0, max_new_tokens=PARITY_TOKENS)
 +            for prompt in PROMPTS
 +        ]
 +
++    def _assert_drafted(self, result: dict) -> None:
++        # Prefill emits the first token, and every later round drafts.
++        num_verifies = result["meta_info"]["spec_verify_ct"]
++        num_decoded = result["meta_info"]["completion_tokens"] - 1
++        self.assertLess(num_verifies, num_decoded)
++        self.assertGreaterEqual(num_verifies * MAX_TOKENS_PER_ROUND, num_decoded)
++
 +    def _check_jumpspec(
-+        self, *, model: str, expected: list[list[int]], extra_args: tuple
++        self, *, target: _Target, expected: list[list[int]], extra_args: tuple
 +    ) -> None:
 +        process = self._launch(
-+            model,
++            target.model,
 +            "--speculative-algorithm",
 +            "JUMPSPEC",
 +            "--jumpspec-adapter-path",
-+            ADAPTERS[model],
++            target.adapter,
 +            *extra_args,
 +        )
 +        try:
-+            self.assertEqual(self._greedy_tokens(), expected)
++            greedy = self._generate_greedy()
 +            results = self._generate(
 +                PROMPTS, temperature=0.7, top_p=0.95, max_new_tokens=MAX_NEW_TOKENS
 +            )
 +        finally:
 +            terminate_and_kill_process_tree(process, wait_timeout=60)
 +
++        self.assertEqual([r["output_ids"] for r in greedy], expected)
 +        self.assertEqual(len(results), len(PROMPTS))
++        for result in greedy + results:
++            self._assert_drafted(result)
 +        num_verifies = sum(r["meta_info"]["spec_verify_ct"] for r in results)
 +        accept_length = MAX_NEW_TOKENS * len(PROMPTS) / num_verifies
-+        print(f"JumpSpec {model} {extra_args} {accept_length=:.2f}")
-+        self.assertGreater(accept_length, MIN_ACCEPT_LENGTH)
++        print(f"JumpSpec {target.model} {extra_args} {accept_length=:.2f}")
++        self.assertGreater(accept_length, target.min_accept_length)
 +
-+    def _check_target(self, model: str) -> None:
-+        process = self._launch(model)
++    def _check_target(self, target: _Target, *variants: tuple) -> None:
++        process = self._launch(target.model)
 +        try:
-+            expected = self._greedy_tokens()
++            expected = [r["output_ids"] for r in self._generate_greedy()]
 +        finally:
 +            terminate_and_kill_process_tree(process, wait_timeout=60)
 +
-+        for extra_args in ((), ("--attention-backend", "triton")):
++        for extra_args in variants:
 +            with self.subTest(extra_args=extra_args):
 +                self._check_jumpspec(
-+                    model=model, expected=expected, extra_args=extra_args
++                    target=target, expected=expected, extra_args=extra_args
 +                )
 +
 +    def test_dense_target(self):
-+        self._check_target("Qwen/Qwen3-4B")
++        self._check_target(DENSE_TARGET, (), ("--attention-backend", "triton"))
 +
 +    def test_hybrid_target(self):
-+        self._check_target("Qwen/Qwen3.8-27B")
++        self._check_target(HYBRID_TARGET, ())
 +
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/test/registered/unit/managers/test_output_streamer_customized_info.py b/test/registered/unit/managers/test_output_streamer_customized_info.py
+index 6a512ef313..4361445921 100644
+--- a/test/registered/unit/managers/test_output_streamer_customized_info.py
++++ b/test/registered/unit/managers/test_output_streamer_customized_info.py
+@@ -91,6 +91,7 @@ class _FakeReq(FakeReq):
+         self.stream = False
+         self.sampling_params = SimpleNamespace(
+             stream_interval=None,
++            stop_regex_strs=[],
+             skip_special_tokens=True,
+             spaces_between_special_tokens=True,
+             no_stop_trim=False,
+diff --git a/test/registered/unit/managers/test_output_streamer_logprobs.py b/test/registered/unit/managers/test_output_streamer_logprobs.py
+index 010967e4cf..14bca0ee7c 100644
+--- a/test/registered/unit/managers/test_output_streamer_logprobs.py
++++ b/test/registered/unit/managers/test_output_streamer_logprobs.py
+@@ -38,6 +38,7 @@ class _FakeReq(FakeReq):
+         self.sampling_params = SimpleNamespace(
+             max_new_tokens=max_new_tokens,
+             stream_interval=None,
++            stop_regex_strs=[],
+             skip_special_tokens=True,
+             spaces_between_special_tokens=True,
+             no_stop_trim=False,
+@@ -88,6 +89,9 @@ class _FakeReq(FakeReq):
+     def get_mm_token_counts(self):
+         return self.mm_image_tokens, self.mm_audio_tokens, self.mm_video_tokens
+ 
++    def check_match_stop_str_prefix(self):
++        return False
++
+ 
+ def _make_accumulator(
+     *, output_sink: OutputSink = OutputSink.DETOKENIZER
+diff --git a/test/registered/unit/managers/test_stop_str_speculative.py b/test/registered/unit/managers/test_stop_str_speculative.py
+index 27dfe2f106..5f91484060 100644
+--- a/test/registered/unit/managers/test_stop_str_speculative.py
++++ b/test/registered/unit/managers/test_stop_str_speculative.py
+@@ -161,6 +161,45 @@ class TestStopStrSpeculative(unittest.TestCase):
+         self.assertTrue(req.finished())
+         self.assertEqual(req.finished_len, 4)
+ 
++    def test_first_stop_in_accept_run_wins(self):
++        """The stop completed first ends the request, as in one-token decoding,
++        whatever its kind and its place in the configured lists."""
++        output = [70, 10, 71]  # "X", "a", "Y"
++        for name, kwargs, matched, finished_len in (
++            ("stop_order", {"stop": ["Y", "X"]}, "X", 1),
++            ("regex_first", {"stop": ["Y"], "stop_regex": ["X"]}, "X", 1),
++            ("eos_first", {"stop": ["Y"], "eos_token_ids": {10}}, 10, 2),
++        ):
++            with self.subTest(name):
++                req = _make_req(output, **kwargs)
++                req.update_finish_state(new_accepted_len=3)
++                self.assertTrue(req.finished())
++                self.assertEqual(req.finished_reason.matched, matched)
++                self.assertEqual(req.finished_len, finished_len)
++
++    def test_stop_str_written_in_more_tokens_than_its_encoding(self):
++        """A stop string must be found when the model spells it with smaller tokens
++        than the tokenizer uses for it."""
++        req = _make_req([10, 60, 70, 71, 62], stop=["aXYb"])
++        req.sampling_params.stop_str_max_len = 1
++        req.update_finish_state(new_accepted_len=1)
++        self.assertTrue(req.finished())
++        self.assertEqual(req.finished_len, 5)
++
++    def test_stop_regex_ignores_unfinished_character(self):
++        """The first bytes of a character that spans tokens decode to U+FFFD, which
++        must not match a pattern such as \\W."""
++        req = _make_req([], stop_regex=[r"\W"])
++        req.tokenizer = SimpleNamespace(
++            eos_token_id=-1,
++            additional_stop_token_ids=None,
++            decode=lambda ids: bytes(list(ids)).decode("utf-8", "replace"),
++        )
++        for byte in "\uac00".encode("utf-8"):
++            req.output_ids.append(byte)
++            req.update_finish_state(new_accepted_len=1)
++            self.assertFalse(req.finished())
++
+     # --- regex matched() branch ---
+     def test_stop_regex_midchunk(self):
+         req = _make_req([10, 11, 70, 71, 20, 21], stop_regex=[r"XY"])
 diff --git a/test/registered/unit/model_executor/test_spec_aux_hidden_state_resolver.py b/test/registered/unit/model_executor/test_spec_aux_hidden_state_resolver.py
-index ca7053ac..7891bcc4 100644
+index ca7053ac53..7891bcc48f 100644
 --- a/test/registered/unit/model_executor/test_spec_aux_hidden_state_resolver.py
 +++ b/test/registered/unit/model_executor/test_spec_aux_hidden_state_resolver.py
 @@ -58,6 +58,7 @@ class TestEagleResolverDraftConfig(unittest.TestCase):
@@ -2081,7 +2281,7 @@ index ca7053ac..7891bcc4 100644
                      is_eagle3=lambda: False,
                  ),
 diff --git a/test/registered/unit/session/test_attention_eviction.py b/test/registered/unit/session/test_attention_eviction.py
-index c1e319c9..3478b17a 100644
+index c1e319c90e..3478b17a79 100644
 --- a/test/registered/unit/session/test_attention_eviction.py
 +++ b/test/registered/unit/session/test_attention_eviction.py
 @@ -374,6 +374,10 @@ def test_dflash_eviction_verify_accept_clamps_at_max_tokens_and_stop():

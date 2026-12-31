@@ -83,7 +83,7 @@ integrations draft in bfloat16 and are slower than the results above, which use 
 
 ### SGLang
 
-One command installs SGLang at commit `66c73aed` with our patch, serves the target with and without the adapter, and
+One command installs SGLang at commit `6d268728` with our patch, serves the target with and without the adapter, and
 compares the greedy answers. It ends with `PASS_EXACT` if all are the same. Rounding in bfloat16 can also decide a near
 tie differently: `PASS_WITHIN_TOLERANCE` means that some answers differ, but the target itself scores each of their
 tokens as its best one or close to it. It needs git, [uv](https://docs.astral.sh/uv/), a C++ compiler and the CUDA 13
@@ -113,11 +113,11 @@ requests. The default cache size allows only 2.
 
 ### vLLM
 
-The patch is for vLLM commit `bbf66cff`. Its prebuilt wheel needs a driver for CUDA 13. On CUDA 12,
+The patch is for vLLM commit `c5988891`. Its prebuilt wheel needs a driver for CUDA 13. On CUDA 12,
 [build vLLM from source](https://docs.vllm.ai/en/latest/getting_started/installation/gpu.html).
 
 ```bash
-C=bbf66cffbbe4eb24a4bcd1a30b22a45d0bd1cd5f
+C=c59888916aa64b177dce4c85593938e05574315a
 git init vllm-jumpspec-install && cd vllm-jumpspec-install
 git fetch --depth 1 https://github.com/vllm-project/vllm $C && git checkout FETCH_HEAD
 git apply ../integrations/vllm/jumpspec.patch
