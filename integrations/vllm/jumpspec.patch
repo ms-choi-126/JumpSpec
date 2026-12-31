@@ -2751,10 +2751,10 @@ index 0000000..b7da1cf
 +                )
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py
 new file mode 100644
-index 0000000..b7fb699
+index 0000000..55bac92
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,220 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +#
@@ -2783,10 +2783,6 @@ index 0000000..b7fb699
 +The draft layers propose all slots in parallel, so a slot does not know which token
 +the previous slot took. The head keeps the top-k candidates of every slot, rescores
 +them given each candidate of the previous slot, and walks the best chain.
-+
-+vLLM's `AdjacentCausalInjection` cannot be reused: it normalizes the readout's input
-+and refines in float32, which JumpSpec heads are not trained with and which changes
-+some drafts.
 +"""
 +
 +import math
