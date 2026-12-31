@@ -447,7 +447,7 @@ def test_a_train_budget_is_met_or_refused(tmp_path):
         assert man["splits"]["train"]["rows"] == n and man["rules"]["train_rows_dropped_for_a_heldout_prompt"] == 2
     with pytest.raises(SystemExit, match="only 6 rows"):
         _build(tmp_path, "n7", heldout_ids=held, train_rows=7)
-    with pytest.raises(SystemExit, match="no kept row has an id"):
+    with pytest.raises(SystemExit, match="No kept row has an id"):
         _build(tmp_path, "none", heldout_ids={"other"})
 
 
@@ -487,7 +487,7 @@ def test_a_heldout_split_that_stays_empty_is_refused(tmp_path):
         second["conversations"] = first["conversations"] + second["conversations"]
     _write(tmp_path / "gen-0.jsonl", rows)
     _ledger(tmp_path / "gen-0.jsonl", len(rows))
-    with pytest.raises(SystemExit, match="no whole conversation fits"):
+    with pytest.raises(SystemExit, match="No whole conversation fits"):
         _build(tmp_path, "one", heldout_rows=1)
 
 

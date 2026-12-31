@@ -1,4 +1,4 @@
-"""The DRV loss: analytic gradients vs autograd re-statements, the normaliser, a full chunk vs a float64 reference."""
+"""The distillation loss: analytic gradients vs autograd re-statements, the normaliser, a full chunk vs a float64 reference."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import torch
 import torch.nn.functional as F
 
 from _util import close, setup
-from jumpspec.model import rlc
-from jumpspec.train import drv_loss as D
+from jumpspec.model import refinement_head as HEAD
+from jumpspec.train import distill_loss as D
 
 V, B, A, H = 40, 5, 4, 16
 
@@ -55,7 +55,7 @@ def test_backbone_gradient_matches_autograd():
     rho = (0.7, 1.3)
     s = (0.5 / rho[0], 0.5 / rho[1])
     z = logits.clone().requires_grad_(True)
-    out = D.drv_rows(z, labels.reshape(-1), sup.reshape(-1), B, teacher, t_index, s, k=16, topk=16, slice_rows=8)
+    out = D.backbone_rows(z, labels.reshape(-1), sup.reshape(-1), B, teacher, t_index, s, k=16, topk=16, slice_rows=8)
     out.loss.backward()
     # reference: float64 autograd of sum s0 r0 l0 + s1 r1 l1 with r from brute-force agreements
     z2 = logits.clone().requires_grad_(True)
@@ -91,7 +91,7 @@ def test_backbone_float32_matches_float64():
     outs = []
     for dt in (torch.float32, torch.float64):
         z = logits.to(dt).requires_grad_(True)
-        o = D.drv_rows(z, labels.reshape(-1), sup, B, D.make_teacher(t_logits.to(dt)), t_index, (0.4, 0.6))
+        o = D.backbone_rows(z, labels.reshape(-1), sup, B, D.make_teacher(t_logits.to(dt)), t_index, (0.4, 0.6))
         o.loss.backward()
         outs.append((o.loss.detach(), z.grad))
     close(outs[0][0], outs[1][0], 1e-5, "loss f32")
@@ -179,7 +179,7 @@ def test_normaliser_update_by_hand():
 def test_check_recipe():
     D.check_recipe({})
     D.check_recipe(dict(D.RECIPE))
-    for bad in ({"drv_t1_term": "tv"}, {"r_lc_topk": 8}, {"drv_temperature_mix": [1.0, 0.0]}):
+    for bad in ({"refine_head_mass_threshold": 0.5}, {"refine_head_topk": 8}, {"temperature_weights": [1.0, 0.0]}):
         try:
             D.check_recipe(bad)
         except ValueError:
@@ -191,7 +191,7 @@ def _head_and_rows(seed=5, dtype=torch.float64):
     g = torch.Generator().manual_seed(seed)
     W = torch.randn(V, H, generator=g, dtype=dtype)
     norm_w = torch.randn(H, generator=g, dtype=dtype) * 0.1
-    head = rlc.attach(W, 1234, refine_layer=7, rank=8, message=6, topk=6, dtype=dtype)
+    head = HEAD.attach(W, 1234, refine_layer=7, rank=8, message=6, topk=6, dtype=dtype)
     with torch.no_grad():                     # move off the zero-write init so every parameter gets a gradient
         for p in head.parameters():
             p.add_(torch.randn(p.shape, generator=g, dtype=dtype) * 0.3)

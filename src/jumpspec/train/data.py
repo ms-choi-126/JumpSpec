@@ -1,22 +1,13 @@
-"""Training rows: the shard reader, anchors, labels, the epoch order and the rank assignment.
+"""Training rows: the shard reader, anchors, labels, the order of an epoch, and which rank runs which sequence.
 
-Shards (written by :mod:`jumpspec.train.prepare_data` / :mod:`jumpspec.train.corpus600k`): ``shard-NNNNN.ids.npy`` (int32,
-rows concatenated) and ``shard-NNNNN.meta.npz`` (offsets [n + 1], prompt_len, category, ...). A row is
-``prompt_ids + response_ids + [<|im_end|>]``; ``ids[prompt_len]`` is the first response token.
+A row is ``prompt_ids + response_ids + [<|im_end|>]``, and ``ids[prompt_len]`` is the first response token. Rows are
+stored concatenated in ``shard-NNNNN.ids.npy``, with their offsets and prompt lengths in ``shard-NNNNN.meta.npz``.
 
-Anchor convention (block NS = 15): slot m of a block anchored at s sits at s + 1 + m and predicts ids[s + 2 + m]; s is
-valid when ``prompt_len - 1 <= s`` and ``s + NS + 1 < len``.
+Slot m of a block at anchor s sits at position s + 1 + m and predicts ids[s + 2 + m]. An anchor is valid when
+``prompt_len - 1 <= s`` and ``s + NS + 1 < len``.
 
-Epoch order: draw i (0-based over the run) reads position ``i % n`` of epoch ``i // n``'s permutation
-``default_rng([0x0E0C, seed, epoch]).permutation(n)`` of the n usable rows; sequence k of step t is draw
-``(t - 1) * seqs_per_step + k``. So rows are a pure function of (seed, step, k): independent of the world size, and a
-resumed or continued run needs no data state besides the step.
-
-Rank assignment (:func:`assign_equal`, used by the trainer): every rank takes exactly seqs_per_step / world sequences
-(the batch plan: micro x accum x world = seqs_per_step, :mod:`jumpspec.train.batch_plan`), most expensive first to the
-least loaded rank that still has room; round robin when that is better. The loss is a global sum over the step's
-sequences, so the assignment only changes the floating-point summation order. A world size that does not split
-seqs_per_step is refused before the run starts. (:func:`assign`, a split that allows uneven counts, is used by the tests.)
+The rows of a step depend only on the seed and the step, not on the number of ranks, so a resumed run needs no other
+data state. Every rank runs the same number of sequences.
 """
 
 from __future__ import annotations
@@ -171,7 +162,7 @@ def assign_equal(costs, world: int) -> list[list[int]]:
         raise ValueError(f"world must be an integer >= 1, got {world!r}")
     costs = [float(c) for c in costs]
     if len(costs) % world:
-        raise ValueError(f"{len(costs)} sequences do not split evenly over world {world} (batch_plan refuses this)")
+        raise ValueError(f"{len(costs)} sequences do not split evenly over world {world}")
     cap = len(costs) // world
     load, mine = [0.0] * world, [[] for _ in range(world)]
     for k in sorted(range(len(costs)), key=lambda i: (-costs[i], i)):

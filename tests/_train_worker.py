@@ -29,10 +29,10 @@ def write_shards(path: Path, n_rows: int, seed: int, vocab: int = 97) -> None:
 
 def tiny_cfg(root: Path, **over) -> dict:
     cfg = {"target_snapshot": "unused", "train_data": str(root / "train"), "heldout_data": str(root / "heldout"),
-           "steps": 3, "k": 4, "block": 3, "max_block": 4, "rank": 4, "alpha": 8.0, "late_bonus_rank": 4,
-           "anchors": 6, "seqs_per_step": 4, "max_len": 64, "mask_chunk": 4, "propose_chunk": 4, "tail_chunk": 4,
-           "warmup_steps": 1, "lr": 1e-2, "r_lc_lr": 2e-2, "r_lc_rank": 16, "r_lc_message": 8, "grad_clip": 5.0,
-           "seed": 7, "dtype": "float64", "ckpt_every": 100, "eval_every": 100, "eval_rows": 2, "eval_anchors": 4,
+           "steps": 3, "k": 4, "block": 3, "max_block": 4, "rank": 4, "alpha": 8.0, "bonus_rank": 4,
+           "anchors": 6, "seqs_per_step": 4, "max_len": 64, "mask_chunk": 4, "propose_chunk": 4, "verify_chunk": 4,
+           "warmup_steps": 1, "lr": 1e-2, "refine_head_lr": 2e-2, "refine_head_rank": 16, "refine_head_message": 8,
+           "grad_clip": 5.0, "seed": 7, "dtype": "float64", "ckpt_every": 100, "eval_every": 100, "eval_rows": 2, "eval_anchors": 4,
            "print_every": 1000, "corpus_check": "none", "target_check": "none"}
     cfg.update(over)
     return cfg
@@ -54,7 +54,7 @@ def gloo_worker(rank: int, world: int, port: int, cfg: dict, out: str, result: s
                        "WORLD_SIZE": str(world), "LOCAL_RANK": str(rank), "CUDA_VISIBLE_DEVICES": ""})
     res = run(cfg, out)
     if rank == 0:
-        torch.save({"masters": res["masters"].state_dict(), "drv": res["drv_norm"], "drv_hc": res["drv_norm_hc"],
+        torch.save({"masters": res["masters"].state_dict(), "norm": res["norm_state"], "aux_norm": res["aux_norm_state"],
                     "loss": res["train"]["loss"]}, result)
     import torch.distributed as dist
 
@@ -84,7 +84,7 @@ def failing_worker(rank: int, world: int, port: int, cfg: dict, out: str, mode: 
     os.environ.update({"MASTER_ADDR": "127.0.0.1", "MASTER_PORT": str(port), "RANK": str(rank),
                        "WORLD_SIZE": str(world), "LOCAL_RANK": str(rank), "LOCAL_WORLD_SIZE": str(world),
                        "CUDA_VISIBLE_DEVICES": "", "JUMPSPEC_PG_TIMEOUT_S": "120"})
-    from jumpspec.train import jumpspec_step as ES
+    from jumpspec.train import jumpspec_step as STEP
     from jumpspec.train import trainer as TR
 
     if mode == "load" and rank == 1:
@@ -92,14 +92,14 @@ def failing_worker(rank: int, world: int, port: int, cfg: dict, out: str, mode: 
             raise FileNotFoundError("simulated: the held-out shards are missing on this node")
         TR.fixed_eval_rows = no_rows
     if mode == "step" and rank == 1:
-        real, calls = ES.sequence, {"n": 0}
+        real, calls = STEP.sequence, {"n": 0}
 
         def oom(*a, **k):
             calls["n"] += 1
             if calls["n"] > 2:                   # 2 sequences per rank per step: the first one of step 2
                 raise torch.cuda.OutOfMemoryError("simulated: out of memory in a sequence")
             return real(*a, **k)
-        ES.sequence = oom
+        STEP.sequence = oom
     if mode == "save" and rank == 0:
         real_save = TR.save_checkpoint
 

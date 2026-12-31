@@ -46,7 +46,7 @@ def main(argv=None) -> int:
     ap.add_argument("--no-verify", action="store_true",
                     help="skip the shard sha256 check against the manifest and the weight-file sha256 against the pins")
     ap.add_argument("--target-check", choices=("pins", "name"), default="pins",
-                    help="smoke.json only: 'name' skips the pin check (an override, recorded; refused by real training)")
+                    help="smoke.json only: 'name' compares only the directory name of the target")
     ap.add_argument("--epoch-schedule", choices=EPOCH_SCHEDULES, default=EPOCH_SCHEDULES[0],
                     help="the lr cycle of the later epochs")
     ap.add_argument("--epochs", type=int, choices=range(2, MAX_EPOCHS + 1), default=DEFAULT_EPOCHS)
@@ -60,7 +60,7 @@ def main(argv=None) -> int:
         for key in ("corpus_check", "target_check"):
             if full[key] == "none":
                 raise SystemExit(f"{key} 'none' is accepted only in the tests (JUMPSPEC_TEST_MODE=1)")
-    man = PROV.corpus_manifest(full)            # refuses anything but the corpus600k selection
+    man = PROV.corpus_manifest(full)
     tok_rec = PROV.tokenizer_check(full)
     PROV.check_epoch(man, E, full)              # E from the shards = the manifest's epoch
     n_verified = PROV.verify_corpus(full) if not a.no_verify else 0
@@ -70,13 +70,13 @@ def main(argv=None) -> int:
         target_rec = TP.check(dict(full, target_check="name" if full["target_check"] == "pins" else full["target_check"]))
         if full["target_check"] == "pins":
             print(f"WARNING: target {a.target_snapshot} NOT checked against the pins (--target-check name): smoke.json "
-                  f"only; the trainer refuses a full run on it unless it passes the pin check", file=sys.stderr)
+                  f"only, a full run needs the check", file=sys.stderr)
     smoke_only = bool(man and man.get("smoke_only"))
     if not smoke_only and E <= cfg["warmup_steps"]:
         raise SystemExit(f"an epoch has {E} steps, but the warmup alone takes {cfg['warmup_steps']}: the corpus needs "
                          f"more than {(cfg['warmup_steps'] + 1) * cfg['seqs_per_step'] - 1} usable rows")
     if smoke_only:
-        print(f"WARNING: {PROV.manifest_path(full)} is a SMOKE-ONLY corpus: the trainer refuses a full run on it",
+        print(f"WARNING: {PROV.manifest_path(full)} is a corpus for short tests: only smoke.json is written",
               file=sys.stderr)
     out = Path(a.out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -95,14 +95,13 @@ def main(argv=None) -> int:
     rest = f"epoch2_{a.epochs}"
     cont = None if smoke_only else dict(epochs_config(e1, E, epochs=a.epochs, schedule=a.epoch_schedule),
                                         name=cfg["name"] + "_" + rest)
-    # a SMOKE-ONLY corpus gets no epoch configs (the trainer would refuse them)
     todo = [("smoke", smoke)] if smoke_only else [("smoke", smoke), ("epoch1", e1), (rest, cont)]
     for _, c in todo:
         validate(c)
     for name, c in todo:
         (out / f"{name}.json").write_text(json.dumps(c, indent=1) + "\n")
     print(json.dumps({"steps_per_epoch": E, "lr": cfg["lr"],
-                      "r_lc_lr": cfg["r_lc_lr"], "out": str(out),
+                      "refine_head_lr": cfg["refine_head_lr"], "out": str(out),
                       "epoch_schedule": None if smoke_only else a.epoch_schedule,
                       "epochs": None if smoke_only else a.epochs,
                       "corpus_manifest_sha256": PROV.corpus_sha256(full), "shards_verified": n_verified,

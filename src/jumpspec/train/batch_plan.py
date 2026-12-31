@@ -1,27 +1,15 @@
-"""The global-batch plan: global batch = micro batch x grad accum x world size, the same for every GPU count.
+"""How the global batch is divided over the GPUs: global batch = micro batch x accumulation x number of ranks.
 
-The global batch is the config's ``seqs_per_step`` (32 sequences of 512 anchors). It, the lr schedule (a function
-of the step only) and the step count (E = usable rows // global batch) never depend on the world size; only how the
-global batch is cut over the ranks does:
-
-    micro  sequences per forward/backward call on one rank
-    accum  micro batches one rank runs, one after another, before the step's single all-reduce
-    world  ranks over all nodes (nnodes x nproc_per_node)
-
-The trainer's step function (:func:`jumpspec.train.jumpspec_step.sequence`) takes ONE sequence per forward/backward and
-adds its loss SUMS into the float32 master gradients, so the only micro batch it runs is 1 (``SUPPORTED_MICRO``);
-accum = global / world sequences per rank. Any (micro, accum) with micro x accum x world = global is arithmetically
-feasible and is listed, but a micro batch the step function cannot run is refused like an infeasible one.
-
-A world size that does not split the global batch evenly is refused before anything starts (the launcher calls the CLI
-below before torchrun; the trainer calls :func:`plan` again before the model loads), with the feasible
-combinations printed. Standard library only (the launcher runs it on the host python).
+The global batch is ``seqs_per_step`` of the config (32). The learning rate schedule and the number of steps depend on it
+and not on the number of GPUs. The trainer runs one sequence per backward pass, so the micro batch is 1 and each rank
+accumulates over 32 / world sequences. The number of ranks must divide the global batch.
 
     python3 -m jumpspec.train.batch_plan --global-batch 32 --world 16 [--micro M] [--accum A]
     python3 -m jumpspec.train.batch_plan --config CFG.json --nnodes 4 --nproc-per-node 4
     python3 -m jumpspec.train.batch_plan --global-batch 32 --table 8 16 32
 
-Exit 0 and one JSON line (the plan) when feasible; exit 2 and the refusal (with the feasible combinations) otherwise.
+Prints the plan as one JSON line. If there is none, it prints the possible combinations and exits with 2. It needs only
+the standard library.
 """
 
 from __future__ import annotations
@@ -87,7 +75,7 @@ def feasible_worlds(global_batch: int, max_world: int | None = None) -> list[int
 
 
 def guidance(global_batch: int, supported_micro=SUPPORTED_MICRO) -> str:
-    """The valid choices, stated once in every refusal."""
+    """The valid choices, for the error messages."""
     ws = feasible_worlds(global_batch)
     runnable = [(w, m, global_batch // w // m) for w in ws for m in supported_micro if (global_batch // w) % m == 0]
     return (f"The global batch is fixed at {global_batch} sequences (it fixes the steps per epoch and the lr schedule; "
@@ -123,34 +111,34 @@ def plan(global_batch: int, world: int, micro: int | None = None, accum: int | N
     if accum is not None:
         _pos_int("accum", accum)
     if w > g:
-        raise BatchPlanError(f"refused: world size {w} is larger than the global batch {g} (every rank needs at least "
+        raise BatchPlanError(f"world size {w} is larger than the global batch {g} (every rank needs at least "
                              f"one sequence per step). " + guidance(g, supported_micro) + "\n" + describe(g, w, supported_micro))
     if g % w:
-        raise BatchPlanError(f"refused: world size {w} does not split the global batch {g} evenly. "
+        raise BatchPlanError(f"world size {w} does not split the global batch {g} evenly. "
                              + guidance(g, supported_micro) + "\n" + describe(g, w, supported_micro))
     per = g // w
     if micro is None:
         if accum is not None:
             if per % accum:
-                raise BatchPlanError(f"refused: accum {accum} does not split the {per} sequences per rank evenly at world {w}.\n"
+                raise BatchPlanError(f"accum {accum} does not split the {per} sequences per rank evenly at world {w}.\n"
                                      + describe(g, w, supported_micro))
             micro = per // accum
         else:
             ok = [m for m in supported_micro if per % m == 0]
             if not ok:
-                raise BatchPlanError(f"refused: no supported micro batch {tuple(supported_micro)} splits the {per} "
+                raise BatchPlanError(f"no supported micro batch {tuple(supported_micro)} splits the {per} "
                                      f"sequences per rank at world {w}.\n" + describe(g, w, supported_micro))
             micro = max(ok)
     if accum is None:
         if per % micro:
-            raise BatchPlanError(f"refused: micro {micro} does not split the {per} sequences per rank evenly at world {w}.\n"
+            raise BatchPlanError(f"micro {micro} does not split the {per} sequences per rank evenly at world {w}.\n"
                                  + describe(g, w, supported_micro))
         accum = per // micro
     if micro * accum * w != g:
-        raise BatchPlanError(f"refused: micro {micro} x accum {accum} x world {w} = {micro * accum * w} != global batch "
+        raise BatchPlanError(f"micro {micro} x accum {accum} x world {w} = {micro * accum * w} != global batch "
                              f"{g}.\n" + describe(g, w, supported_micro))
     if micro not in supported_micro:
-        raise BatchPlanError(f"refused: micro batch {micro} is not runnable (supported: {tuple(supported_micro)}).\n"
+        raise BatchPlanError(f"micro batch {micro} is not runnable (supported: {tuple(supported_micro)}).\n"
                              + describe(g, w, supported_micro))
     return BatchPlan(g, w, micro, accum)
 

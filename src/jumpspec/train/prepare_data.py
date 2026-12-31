@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build JumpSpec's training rows for Qwen/Qwen3.8-27B from the target's own greedy outputs (CPU only).
+"""Build the training rows for Qwen/Qwen3.8-27B from the target's own greedy outputs (CPU only).
 
     CUDA_VISIBLE_DEVICES= python -m jumpspec.train.prepare_data --out DATA/train_data \
         --snapshot TOKENIZER_SNAPSHOT_AT_37561816 \
@@ -9,64 +9,28 @@
 
 With your own prompts, ``--out``, ``--snapshot`` and ``--extra-gen`` are enough: each row carries its ``category``.
 
-The tokenizer is pinned to the target's revision. Rows that are too long are dropped, never cut.
+What happens to a row:
 
-Rules:
+* It must hold a finished answer: the last message is the assistant's, is not empty and has no reasoning part.
+* The prompt is rendered with the chat template, thinking off. The answer is encoded as plain text, plus ``<|im_end|>``.
+* It is dropped if the prompt is longer than 2048 tokens, if the answer has a U+FFFD or does not survive encoding and
+  decoding, or if the whole row is longer than ``--max-len`` (4096). Rows are never cut.
+* Of rows with the same id, the first is kept. ``--replace-pool-ids`` drops the pool's rows of the listed ids.
+* Its category is chat, stem, math or code: from the Nemotron and CodeAlpaca files, or from the row itself.
+* Whole conversations go to the held-out split: ``--heldout-rows`` (2000) rows, spread over the categories, or the
+  conversations listed in ``--heldout-ids``. Training rows with the prompt of a held-out row are dropped.
 
-* a source row must be a generator "success" row: ``turn_index`` points at the last message, which is the
-  assistant turn; ``id == "<source_id>::turn<turn_index>"``; non-empty content; no reasoning content; no think
-  marker. Anything else is invalid (counted, never stored).
-* prompt: ``apply_chat_template(conversations[:turn_index], tokenize=False, add_generation_prompt=True,
-  enable_thinking=False)`` then ``encode(add_special_tokens=False)`` with the transformers tokenizer (the call
-  the generation engine made). Response: ``tokenizer.json`` as shipped, special tokens split (a literal
-  ``<|im_end|>`` in an answer is text), plus the ``<|im_end|>`` id.
-* drops, in this order: prompt longer than 2048 tokens; a U+FFFD in the response; a response that does not
-  round-trip through the encoder (not NFC); prompt + response + end-of-turn longer than ``--max-len`` (default
-  4096). The last one DROPS the row and never cuts it: every stored row ends with ``<|im_end|>`` and
-  ``truncated`` is false everywhere. Rows dropped for length (and only for length) are listed in
-  ``over_max_len.tsv.gz``. Responses that reached the generation cap (16384 tokens) were never written by the
-  generator (finish_reason "length"), so they are absent here as before.
-* duplicate row ids: the first one is kept.
-* ``--replace-pool-ids`` (a list of ids): pool rows of these source ids are
-  dropped (``drop: replaced by regeneration``) whatever the extra files hold, so a regenerated row replaces its pool
-  row and a pool row whose prompt rendering changed is never kept.
-* ``--bind NAME=PATH`` records PATH's sha256 in the manifest (``bound_inputs``): the stage runner binds the split
-  to the generation merge record and the regeneration list it was made from.
-* split by ``source_id`` (whole conversations): ``--heldout-rows`` (2000) rows ordered by
-  ``sha256(f"{seed}:{source_id}")``, filling per-category largest-remainder quotas; or exactly the source ids of
-  ``--heldout-ids`` that survive here. Seed 20260923. Train rows (optionally a uniform sample of
-  ``--train-rows``) and heldout rows are each permuted by ``np.random.default_rng(seed)``; the heldout order does not
-  depend on ``--train-rows``.
-* categories: Nemotron-Post-Training-Dataset-v2 uuid sets (chat, stem, math, code, first match in that order),
-  then CodeAlpaca-20k ids; ids of ``--extra-gen`` rows by prefix (``EXTRA_PREFIXES``); then the row's own
-  ``category`` field (chat, stem, math or code). A row joining no category
-  makes the build refuse (unless ``--allow-category-mismatch``).
+The tokenizer files must be those of the pinned revision; ``--allow-other-revision`` accepts others.
 
-Tokenizer pin: the files of ``--snapshot`` must hash to Qwen/Qwen3.8-27B @ 37561816 (``TOKENIZER_SHA256``);
-``--allow-other-revision`` overrides (recorded). The weights at 37561816 are those of 1d4bf0f2, the revision the
-earlier pool was generated with (same LFS objects); only chat_template.jinja (adds ``{% generation %}`` tags that
-render nothing), tokenizer_config.json and the README differ, and the rendered prompts are the same strings.
-Every row's prompt is also rendered by :func:`qwen38_prompt_reference` (a hand-written renderer of the template
-for thinking-off text conversations); a difference is counted (``template_reference_mismatch``).
+Output::
 
-OUTPUT (what the trainer's data loader reads)::
-
-    <out>/train/shard-NNNNN.ids.npy      int32, the rows' ids concatenated (np.load(..., mmap_mode="r"))
-    <out>/train/shard-NNNNN.meta.npz     offsets int64 [n+1], prompt_len int32 [n], category uint8 [n]
-                                         (index into CATEGORIES), truncated bool [n] (always false here),
-                                         row_id str [n], source_id str [n], src_file int16 [n] (index into
-                                         manifest["sources"]), src_offset int64 [n] (byte offset of the source line)
+    <out>/train/shard-NNNNN.ids.npy      int32, the rows' ids concatenated
+    <out>/train/shard-NNNNN.meta.npz     offsets, prompt_len, category, truncated (always false), row_id, source_id,
+                                         src_file and src_offset (where the row came from)
     <out>/heldout/shard-NNNNN.*          the same
-    <out>/manifest.json                  rules, counts, sources and their ledgers, tokenizer revision + file sha256,
-                                         split statistics, output file hashes
-    <out>/over_max_len.tsv.gz            rows dropped for length: source_id, row_id, category, subsource,
-                                         prompt_len, response_len_incl_eot, total, src_file, src_offset
-    <out>/audit_rows.json                flag -> [[src_file, src_offset, row_id], ...] (at most AUDIT_CAP per flag)
-
-Row: ``ids = prompt_ids + response_ids + [<|im_end|>]``; ``prompt_len = len(prompt_ids)`` (the prompt ends with the
-generation prompt ``<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n``, so ``ids[prompt_len]`` is the first
-response token). JumpSpec's anchor contract: anchors ``s`` with ``prompt_len - 1 <= s`` and ``s + NS + 1 < len``
-(NS = 15), slot m at ``s + 1 + m`` predicting ``ids[s + 2 + m]``; the loss never reads a prompt token.
+    <out>/manifest.json                  rules, counts, sources, tokenizer files, file hashes
+    <out>/over_max_len.tsv.gz            the rows dropped for length
+    <out>/audit_rows.json                flag -> [[src_file, src_offset, row_id], ...]
 """
 
 from __future__ import annotations
@@ -95,7 +59,7 @@ import numpy as np
 
 MODEL_ID = "Qwen/Qwen3.8-27B"
 REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"           # the target (tokenizer pin)
-POOL_REVISION = "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"      # the earlier pool's generation revision
+POOL_REVISION = "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"      # the revision the pool was generated with
 SAME_WEIGHTS = (REVISION, POOL_REVISION)                         # identical safetensors (same LFS sha256)
 TOKENIZER_SHA256 = {                                             # files at REVISION
     "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
@@ -215,8 +179,8 @@ def qwen38_prompt_reference(messages: Sequence[dict[str, Any]], *, enable_thinki
     file only adds ``{% generation %}`` tags) for plain-text conversations, without jinja or transformers.
 
     ``None`` for enable_thinking / reasoning_effort / preserve_thinking means "not passed". Covers string contents,
-    the roles system / user / assistant and an assistant ``reasoning_content`` string. Refused (ValueError): tools,
-    tool calls, the tool role, image or video parts."""
+    the roles system / user / assistant and an assistant ``reasoning_content`` string. Tools,
+    tool calls, the tool role, images and videos raise a ValueError."""
     if not messages:
         raise ValueError("No messages provided.")
     ri = ""
@@ -408,7 +372,7 @@ def check_ledger(name: str, led: dict, snapshot_sha: dict | None = None) -> list
 
 
 def pool_sources(pool: str, provenance: str, check_sha: bool = True) -> tuple[list[Source], list[str]]:
-    """The merged earlier pool as one source per generation shard (the shard's byte range of the merged file, from
+    """The merged pool as one source per generation shard (the shard's byte range of the merged file, from
     its ledger's bytes_written in shard order), with every ledger checked."""
     prov = json.loads(Path(provenance).read_text())
     fail = []
@@ -761,13 +725,13 @@ class BuildConfig:
 
 def build(cfg: BuildConfig, tok) -> dict[str, Any]:
     """Run the rules over ``cfg.sources`` with the encoders ``tok`` and write the split (see the module docstring).
-    Returns the manifest; raises SystemExit on a refusal."""
+    Returns the manifest."""
     if cfg.max_len <= cfg.max_prompt:
         raise SystemExit(f"--max-len {cfg.max_len} must exceed max_prompt {cfg.max_prompt}")
     t0 = time.time()
     out = Path(cfg.out)
     if out.exists():
-        raise SystemExit(f"REFUSING: {out} exists. Give a new folder.")
+        raise SystemExit(f"{out} exists. Give a new folder.")
     _W.update(tok=tok, cat_of=cfg.cat_of, max_len=cfg.max_len, max_prompt=cfg.max_prompt,
               windows=[s.window for s in cfg.sources])
     tasks = chunk_ranges(cfg.sources, cfg.limit_bytes)
@@ -816,7 +780,7 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
     row_cat = np.array([r[6] for r in rows], dtype=object)
     cat_all = {k[8:]: v for k, v in counts.items() if k.startswith("cat_all:")}
     if cat_all.get("unknown", 0) and not cfg.allow_category_mismatch:
-        raise SystemExit(f"REFUSING: {cat_all['unknown']} source rows join no category: give each prompt row a 'category' "
+        raise SystemExit(f"{cat_all['unknown']} source rows join no category: give each prompt row a 'category' "
                          f"of {', '.join(OWN_CATEGORIES)}")
 
     sids = np.array([r[3] for r in rows], dtype=object)
@@ -824,25 +788,25 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
         held_sids = set(cfg.heldout_ids) & set(sids.tolist())
         quota = {"rule": "--heldout-ids", "listed": len(cfg.heldout_ids), "present": len(held_sids)}
         if not held_sids:
-            raise SystemExit("REFUSING: no kept row has an id of --heldout-ids")
+            raise SystemExit("No kept row has an id of --heldout-ids")
     else:
         held_sids, quota = choose_heldout(sids, row_cat, cfg.heldout_rows, cfg.seed)
         if cfg.heldout_rows > 0 and not held_sids:
-            raise SystemExit(f"REFUSING: no whole conversation fits --heldout-rows {cfg.heldout_rows} (rows per category: "
+            raise SystemExit(f"No whole conversation fits --heldout-rows {cfg.heldout_rows} (rows per category: "
                              f"{quota}): use a larger one")
     is_held = np.array([s in held_sids for s in sids], dtype=bool)
     held_idx, pool_idx = np.flatnonzero(is_held), np.flatnonzero(~is_held)
     if len(held_idx) and not any(n_anchors(rows[i][4], len(rows[i][5])) for i in held_idx):
-        raise SystemExit("REFUSING: every held-out answer is too short to score a drafted block")
+        raise SystemExit("Every held-out answer is too short to score a drafted block")
     # Two conversations can start with the same prompt. The held-out one keeps it.
     held_prompts = {rows[i][5][:rows[i][4]].tobytes() for i in held_idx}
     unseen = np.array([rows[i][5][:rows[i][4]].tobytes() not in held_prompts for i in pool_idx], dtype=bool)
     free, shared = pool_idx[unseen], int((~unseen).sum())
     if not len(free):
-        raise SystemExit(f"REFUSING: no rows are left to train on ({len(held_idx)} went to the held-out split and {shared} "
+        raise SystemExit(f"No rows are left to train on ({len(held_idx)} went to the held-out split and {shared} "
                          f"more have one of its prompts): use more prompts or a smaller --heldout-rows")
     if cfg.train_rows > len(free):
-        raise SystemExit(f"REFUSING: --train-rows {cfg.train_rows}, but only {len(free)} rows are left to train on")
+        raise SystemExit(f"--train-rows {cfg.train_rows}, but only {len(free)} rows are left to train on")
     rng = np.random.default_rng(cfg.seed)
     if cfg.train_rows and cfg.train_rows < len(free):
         train_idx = np.sort(rng.choice(free, size=cfg.train_rows, replace=False))
@@ -1014,8 +978,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--replace-pool-ids", default="",
                     help="drop pool rows of these source ids (a list, or a TSV with a source_id column)")
     ap.add_argument("--bind", action="append", default=[], metavar="NAME=PATH",
-                    help="record PATH's sha256 under manifest bound_inputs[NAME] (the stage runner compares them to "
-                         "refuse a split made from other inputs)")
+                    help="record PATH's sha256 under manifest bound_inputs[NAME] ")
     args = ap.parse_args(argv)
     if args.heldout_rows < 1:
         ap.error("--heldout-rows: the trainer needs at least one held-out row")

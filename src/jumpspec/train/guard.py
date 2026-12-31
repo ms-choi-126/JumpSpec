@@ -1,19 +1,15 @@
-"""The divergence guard (config ``guard``, default none): a run that starts to diverge goes back to its last clean
-checkpoint and goes on at a lower lr, instead of training to the end of the epoch on broken weights.
+"""The divergence guard (config ``guard``, off by default): a run that starts to diverge goes back to an earlier
+checkpoint and continues with a lower learning rate.
 
-An alarm is one of (every rank sees the same all-reduced numbers, so every rank decides the same):
+It reacts to one of:
 
-    a loss or gradient norm that is not finite (the optimizer step of that batch is not taken);
-    the median loss of the last ``window`` steps more than ``loss_rise`` above the lowest such median so far;
-    ``hits`` of the last ``window`` steps with a gradient norm (before the clip) above ``gnorm_factor`` x grad_clip.
+    a loss or gradient norm that is not finite;
+    a median loss of the last ``window`` steps more than ``loss_rise`` above the lowest such median so far;
+    ``hits`` of the last ``window`` steps with a gradient norm above ``gnorm_factor`` x grad_clip.
 
-On an alarm the trainer reloads the newest checkpoint at least 2 x ``window`` steps old (soon after a rollback, with
-nothing older: the same one again) with its weights, optimizer, data RNG and normalisers, multiplies every later lr by
-``lr_factor`` and repeats the same steps of data. ``OUT/guard.json`` keeps the factor, the list of rollbacks and the
-checkpoint OUT was started from: a restart of OUT reads it. Each checkpoint keeps a copy, and what the guard had seen: a
-run that starts in a new OUT from a checkpoint reads that copy, so later rollbacks of the old run do not count. A run
-goes back only to checkpoints of its schedule, not to one that a stop request wrote. So a run that was
-stopped and resumed goes back to the same step as one that was never stopped.
+The trainer then loads the newest checkpoint that is at least 2 x ``window`` steps old (soon after a rollback, the same
+one again), multiplies every later learning rate by ``lr_factor`` and repeats the same steps of data. ``OUT/guard.json``
+records this, and each checkpoint keeps a copy, so a run that was stopped and resumed behaves like one that was not.
 After ``max_rollbacks``, or with no checkpoint to go back to, the run ends with an error.
 """
 

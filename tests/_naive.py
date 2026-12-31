@@ -79,14 +79,14 @@ def naive_rows(target, prefix_ids: torch.Tensor, x0: torch.Tensor, layers: range
     return x
 
 
-def naive_block(model, ids: torch.Tensor, end: int, fork: torch.Tensor, bonus: int, block: int | None = None):
-    """An JumpSpec block after ``ids[:end + 1]``: x0 = fork + slot_embed + bonus vector; layers L0 .. n - 1."""
+def naive_block(model, ids: torch.Tensor, end: int, join_state: torch.Tensor, bonus: int, block: int | None = None):
+    """A drafted block after ``ids[:end + 1]``: x0 = join_state + slot_embed + bonus vector, from the join layer on."""
     B = model.block if block is None else block
-    x0 = fork[None, :] + model.slot_embed[:B] + model.bonus_vectors(torch.tensor([bonus]))[0][None, :]
-    return naive_rows(model.target, ids[:end + 1], x0, range(model.L0, model.n), lora=True, mode=model.gdn_mode)
+    x0 = join_state[None, :] + model.slot_embed[:B] + model.bonus_vectors(torch.tensor([bonus]))[0][None, :]
+    return naive_rows(model.target, ids[:end + 1], x0, range(model.join_layer, model.n), lora=True, mode=model.gdn_mode)
 
 
-def naive_x_l0(model, tokens: torch.Tensor) -> torch.Tensor:
-    """x_L0 of the last row of a plain causal pass over ``tokens``."""
-    rec = model.target.context(tokens, resid_layers=[model.L0])
-    return rec.resid[model.L0][-1]
+def naive_join_state(model, tokens: torch.Tensor) -> torch.Tensor:
+    """the join-layer state of the last row of a plain causal pass over ``tokens``."""
+    rec = model.target.context(tokens, resid_layers=[model.join_layer])
+    return rec.resid[model.join_layer][-1]

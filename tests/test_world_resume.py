@@ -6,7 +6,7 @@ checkpoint every 3 steps. A third run Y goes 4 -> 2 from the start (world 4 for 
 ``--resume-from`` into a NEW output dir. The corpus has 40 rows at 4 sequences per step, so the runs cross the epoch
 boundary (a new permutation) before step 12. Compared at step 12 (both runs' last checkpoint) and per step:
 
-* optimizer: every AdamW tensor (exp_avg, exp_avg_sq) and step count; the masters; both DRV normalisers;
+* optimizer: every AdamW tensor (exp_avg, exp_avg_sq) and step count; the masters; both normalizers;
 * scheduler: the lr applied at every step (exactly equal: a function of the step only);
 * data: the rows of every step (exactly equal), every step present once, each row of a step run by exactly one rank
   (the trainer's own per-step check), each epoch a permutation of the usable rows (none repeated, none skipped);
@@ -152,7 +152,7 @@ def test_world_size_changes_across_the_epoch_boundary_in_the_restart_warmup(tmp_
 
 def _check_against_reference(tmp_path, cfg, ref, chg, legs, first, worlds):
 
-    # --- checkpoints at step 12: optimizer, masters, DRV, RNG, step
+    # --- checkpoints at step 12: optimizer, masters, normalizers, RNG, step
     a, b = _state(ref, 12), _state(chg, 12)
     assert a["step"] == b["step"] == 12
     _close_tree(a["masters"], b["masters"], "masters")
@@ -162,8 +162,8 @@ def _check_against_reference(tmp_path, cfg, ref, chg, legs, first, worlds):
     for i in oa["state"]:
         assert int(oa["state"][i]["step"]) == int(ob["state"][i]["step"]) == 12
         _close_tree(oa["state"][i], ob["state"][i], f"optimizer.state[{i}]")
-    _close_tree(a["drv_norm"], b["drv_norm"], "drv_norm")
-    _close_tree(a["drv_norm_hc"], b["drv_norm_hc"], "drv_norm_hc")
+    _close_tree(a["norm_state"], b["norm_state"], "norm_state")
+    _close_tree(a["aux_norm_state"], b["aux_norm_state"], "aux_norm_state")
     assert a["data_rng"] == b["data_rng"]                               # exactly: the next step's seeds
     assert torch.equal(a["torch_rng"], b["torch_rng"])
     assert a["layout"]["world_size"] == 2

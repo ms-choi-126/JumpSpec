@@ -27,38 +27,39 @@ CONFIG, WEIGHTS, TRAINING = "jumpspec_config.json", "model.safetensors", "traini
 def export_state(state: dict, base_model: str = TARGET_REPO) -> tuple[dict, dict, dict]:
     """(tensors, adapter config, training record) of an ``adapters.pt`` payload."""
     meta, params = state["meta"], state["params"]
-    if "r_lc" not in state:
+    if "refine_head" not in state:
         raise ValueError("the checkpoint has no refinement head")
     if meta["gdn_mode"] != "scan" or meta["max_block"] != meta["block"] + 1:
         raise ValueError(f"the server needs gdn_mode scan and max_block = block + 1, not {meta['gdn_mode']}, "
                          f"{meta['max_block']} and {meta['block']}")
-    tensors = {"slot_embed": params["slot_embed"], "bonus.lora_a": params["late_bonus.lora_a"],
-               "bonus.lora_b": params["late_bonus.lora_b"]}
+    tensors = {"slot_embed": params["slot_embed"], "bonus.lora_a": params["bonus_projection.lora_a"],
+               "bonus.lora_b": params["bonus_projection.lora_b"]}
     tensors |= {n.removeprefix("target."): t for n, t in params.items() if n.startswith("target.layers.")}
     if len(tensors) != len(params):
         raise ValueError(f"unknown tensors {sorted(set(params) - {'slot_embed'})[:4]}")
     last = meta["n_layers"] - 1
-    head = state["r_lc"]["params"]
+    head = state["refine_head"]["params"]
     names = {"readout": f"readouts.{last}.weight", "write": f"writes.{last}.weight", "message": "message.weight",
              "receiver_gate": "receiver_gate.weight", "predecessor_gate": "predecessor_gate.weight", "bias": "bias"}
     if set(head) != set(names.values()):
         raise ValueError(f"unexpected refinement head tensors {sorted(head)}")
     tensors |= {f"head.{new}": head[old] for new, old in names.items()}
-    tensors |= {f"head.basis.{n}": state["r_lc"]["basis"][n].to(torch.float64)
+    tensors |= {f"head.basis.{n}": state["refine_head"]["basis"][n].to(torch.float64)
                 for n in ("directions", "values", "mean")}
-    # Codes of a few tokens, so that the server can refuse another target of the same shape.
-    tensors["head.basis.check_tokens"] = torch.as_tensor(state["r_lc"]["check_ids"], dtype=torch.int64)
-    tensors["head.basis.check_codes"] = state["r_lc"]["check_codes"].to(torch.float32)
+    # Codes of a few tokens, so that the server can tell another target of the same shape.
+    tensors["head.basis.check_tokens"] = torch.as_tensor(state["refine_head"]["check_ids"], dtype=torch.int64)
+    tensors["head.basis.check_codes"] = state["refine_head"]["check_codes"].to(torch.float32)
     if bad := [n for n, t in tensors.items() if not torch.isfinite(t).all()]:
         raise ValueError(f"tensors with values that are not finite: {bad[:4]}")
-    if meta["rank"] < 1 or meta["late_bonus_rank"] < 1 or not math.isfinite(meta["alpha"]):
-        raise ValueError(f"alpha {meta['alpha']} and the ranks {meta['rank']} and {meta['late_bonus_rank']} must be a "
+    if meta["rank"] < 1 or meta["bonus_rank"] < 1 or not math.isfinite(meta["alpha"]):
+        raise ValueError(f"alpha {meta['alpha']} and the ranks {meta['rank']} and {meta['bonus_rank']} must be a "
                          f"finite number and positive integers")
     config = {"format_version": FORMAT_VERSION, "base_model_name_or_path": base_model,
               "num_hidden_layers": meta["n_layers"], "hidden_size": params["slot_embed"].shape[1],
-              "draft_start_layer": meta["L0"], "block_size": meta["block"], "lora_rank": meta["rank"],
-              "lora_scale": meta["alpha"] / meta["rank"], "bonus_rank": meta["late_bonus_rank"],
-              "head": {"rank": meta["r_lc_rank"], "message_size": meta["r_lc_message"], "top_k": meta["r_lc_topk"]}}
+              "draft_start_layer": meta["join_layer"], "block_size": meta["block"], "lora_rank": meta["rank"],
+              "lora_scale": meta["alpha"] / meta["rank"], "bonus_rank": meta["bonus_rank"],
+              "head": {"rank": meta["refine_head_rank"], "message_size": meta["refine_head_message"],
+                       "top_k": meta["refine_head_topk"]}}
     extra = state.get("extra", {})
     record = {"step": extra.get("step"), "seed": meta["seed"], "config": extra.get("config"),
               "corpus_manifest_sha256": extra.get("corpus_manifest_sha256")}

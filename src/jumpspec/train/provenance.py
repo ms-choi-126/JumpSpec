@@ -1,13 +1,8 @@
-"""Run provenance: which corpus, code and versions a run used.
+"""What a run was trained on: the corpus, the code and the versions.
 
-- :func:`corpus_manifest`: the training corpus must be the 600K selection (``jumpspec.train.corpus600k``: its
-  ``manifest.json`` next to ``train/``), not the larger prepared pool or anything else. Refused
-  otherwise, unless the config says ``corpus_check: "none"`` (tests only).
-- :func:`corpus_sha256`: the sha256 of that manifest (it lists every shard's sha256 and the epoch's training order),
-  recorded in the run manifest and in every checkpoint; resume / continue refuse another corpus.
-- :func:`verify_corpus`: recompute the shard sha256 against the manifest (all files once in ``make_configs``,
-  the small ones at every start).
-- :func:`run_record`: git commit, torch / triton / CUDA versions, vendored kernel record, device name.
+The corpus must be the output of :mod:`jumpspec.train.corpus600k`. The sha256 of its ``manifest.json``, which lists the
+sha256 of every shard, is stored in the run's manifest and in every checkpoint, and a run resumes only on the same
+corpus.
 """
 
 from __future__ import annotations

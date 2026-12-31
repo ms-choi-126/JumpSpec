@@ -1,4 +1,4 @@
-"""The global-batch plan (pure functions): global batch = micro x accum x world, fixed for every world size; refusals
+"""The global-batch plan (pure functions): global batch = micro x accum x world, fixed for every world size; errors
 list the feasible combinations; the equal-count rank assignment."""
 
 from __future__ import annotations
@@ -48,14 +48,14 @@ def test_plan_fixes_the_global_batch_for_every_world():
                 _refused(BP.plan, g, w)
 
 
-def test_refusals_print_the_feasible_combinations():
+def test_errors_print_the_feasible_combinations():
     msg = _refused(BP.plan, 32, 24)
     assert "world size 24 does not split the global batch 32 evenly" in msg
     assert "Feasible world sizes: [1, 2, 4, 8, 16, 32]" in msg
     assert "world 8: (micro 1, accum 4), (micro 2, accum 2), (micro 4, accum 1)" in msg
     assert "world 16: (micro 1, accum 2), (micro 2, accum 1)" in msg and "world 32: (micro 1, accum 1)" in msg
     _refused(BP.plan, 32, 3)
-    # world 64 (above the global batch) and world 12 (not a factor of 32): refused with the guidance
+    # world 64 (above the global batch) and world 12 (not a factor of 32): an error with the valid choices
     valid = ("Valid GPU counts: 1/2/4/8/16/32 (at most 32), each with micro 1 and accum = 32 / world: 1 GPUs -> micro 1 "
              "x accum 32, 2 GPUs -> micro 1 x accum 16, 4 GPUs -> micro 1 x accum 8, 8 GPUs -> micro 1 x accum 4, "
              "16 GPUs -> micro 1 x accum 2, 32 GPUs -> micro 1 x accum 1.")
@@ -84,7 +84,7 @@ def test_env_and_cli(tmp_path):
     err, out = io.StringIO(), io.StringIO()
     with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
         assert BP.main(["--global-batch", "32", "--world", "24"]) == 2
-    assert "refused" in err.getvalue() and "Feasible world sizes" in err.getvalue() and out.getvalue() == ""
+    assert "does not split" in err.getvalue() and "Feasible world sizes" in err.getvalue() and out.getvalue() == ""
     cfg = tmp_path / "c.json"
     cfg.write_text(json.dumps({"seqs_per_step": 32}))
     out = io.StringIO()

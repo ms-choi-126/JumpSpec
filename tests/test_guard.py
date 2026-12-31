@@ -78,7 +78,7 @@ def test_rollback_repeats_the_steps_at_a_lower_lr(tmp_path):
     b = run(dict(cfg), str(tmp_path / "b"), resume=True)
     for n, t in a["masters"].state_dict().items():
         assert torch.equal(t, b["masters"].state_dict()[n]), n
-    assert a["drv_norm"] == b["drv_norm"] and a["drv_norm_hc"] == b["drv_norm_hc"]
+    assert a["norm_state"] == b["norm_state"] and a["aux_norm_state"] == b["aux_norm_state"]
 
 
 def test_the_world_record_has_no_overlap_after_a_rollback(tmp_path):
@@ -190,7 +190,7 @@ def test_a_run_that_really_diverges_is_caught(tmp_path):
     _data(tmp_path)
     rule = dict(RULE, window=2, hits=2, loss_rise=0.5)
     try:
-        run(tiny_cfg(tmp_path, steps=60, lr=30.0, r_lc_lr=60.0, warmup_steps=20, ckpt_every=4, keep_last=50, guard=rule),
+        run(tiny_cfg(tmp_path, steps=60, lr=30.0, refine_head_lr=60.0, warmup_steps=20, ckpt_every=4, keep_last=50, guard=rule),
             str(tmp_path / "a"))
         ended = True
     except RuntimeError as e:

@@ -1,30 +1,15 @@
-"""Our forward of the hybrid target (HF ``qwen3_5_text``: Qwen3.5 / 3.6 / 3.8) over its own weights.
+"""The forward pass of the hybrid target (Hugging Face ``qwen3_5_text``: Qwen3.5, 3.6 and 3.8) over its own weights.
 
-Each layer computes what HF transformers' ``modeling_qwen3_5.py`` computes, in the compute dtype where HF
-computes in float32 (norms, rotary angles, GDN core):
+Each layer computes what ``modeling_qwen3_5.py`` in transformers computes: attention or Gated DeltaNet (GDN,
+:mod:`jumpspec.model.gdn`), then an MLP. There are two kinds of passes:
 
-* decoder layer: ``x + mixer(input_layernorm(x))``, then ``+ mlp(post_attention_layernorm(x))`` (SwiGLU); final
-  ``norm``; ``lm_head``. Every RMSNorm scales by ``(1 + weight)``; the GDN output norm by ``weight``.
-* full attention: ``q_proj`` emits ``[q | gate]`` per head; per-head ``q_norm`` / ``k_norm``; partial RoPE on the
-  first ``rotary_dim`` dims; GQA; output times ``sigmoid(gate)``; ``o_proj``.
-* GDN: ``in_proj_qkv`` -> depthwise causal conv + SiLU -> q, k, v; ``in_proj_z`` gates the output; ``in_proj_a`` /
-  ``in_proj_b`` give the decay and the delta-rule gate (:mod:`jumpspec.model.gdn`); ``RMSNormGated(o, z)``;
-  ``out_proj``. ``A_log`` is held in float32 (as SGLang holds it).
+* :meth:`HybridLM.context` runs one sequence and records what later rows read: the keys and values of the attention
+  layers, the inputs and states of the GDN layers, the hidden state that enters chosen layers, and the last layer's
+  output at chosen rows.
+* :meth:`HybridLM.rows` runs groups of rows through a range of layers. Group j reads the recorded context up to
+  ``ends[j]`` and its own earlier rows. ``lora=True`` turns the adapters on, for mask tokens only.
 
-Two kinds of passes, used by training and by the engine:
-
-* :meth:`HybridLM.context` runs one sequence causally (no grad) and records what later rows read: K/V of the
-  attention layers; per GDN layer the boundary states (every ``gdn.BOUNDARY`` rows), the post-conv k, v and the
-  gate projections of every row (from which the state after any row is advanced: :func:`gdn.states_at`) and the
-  pre-conv rows (conv history); the residual entering chosen layers; the last layer's output at chosen rows.
-* :meth:`HybridLM.rows` runs ``nb`` groups ("branches") of R rows through a range of layers. Branch j's rows sit at
-  ``positions[j]``; at an attention layer they read the context keys ``0 .. ends[j]`` plus their own branch's
-  earlier rows (causal); at a GDN layer they start from the branch's state and conv history (:class:`RowContext`)
-  and either continue the true recurrence (``gdn_mode="scan"``: target rows) or read the frozen state plus their
-  own block-local writes (``gdn_mode="split"``: JumpSpec's MASK rows). ``lora=True`` turns the adapters on (MASK rows
-  only; target rows never see one).
-
-No module is shared with transformers: :func:`load_hybrid` reads the safetensors shards of the text model.
+:func:`load_hybrid` reads the safetensors files of the text model.
 """
 
 from __future__ import annotations
@@ -439,7 +424,7 @@ class HybridLM(nn.Module):
         (optional dict) receives ``("kv", i)`` = (k, v) of the rows at attention layers, ``("gdn", i)`` = (states
         after every row ``[nb, HV, R, Dk, Dv]``, pre-conv rows ``[nb, R, C]``) at GDN layers (scan mode), and
         ``("resid", i)`` for i in ``collect["resid_layers"]``. ``hook(i, x)`` may replace the residual entering layer
-        i (the late bonus). Returns the residual after the last layer."""
+        i (the bonus-token projection). Returns the residual after the last layer."""
         if gdn_mode not in ("scan", "split"):
             raise ValueError(f"gdn_mode {gdn_mode!r}")
         cos, sin = self.cos_sin(positions)
@@ -553,7 +538,7 @@ def _target_name(key: str) -> str | None:
 
 def load_hybrid(snapshot, dtype=torch.bfloat16, device="cpu") -> HybridLM:
     """The text model of a Qwen3.5-family snapshot (config.json + ``*.safetensors``), weights by name, frozen. The
-    vision tower and the MTP layer are skipped; ``A_log`` is held in float32. Refuses a missing tensor."""
+    vision tower and the MTP layer are skipped; ``A_log`` is held in float32."""
     from safetensors import safe_open
 
     snap = Path(snapshot)

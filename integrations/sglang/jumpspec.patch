@@ -866,13 +866,15 @@ index 00000000..22d1b2a3
 +        raise ValueError(f"JUMPSPEC does not support {', '.join(rejected)}.")
 diff --git a/python/sglang/srt/speculative/jumpspec_head.py b/python/sglang/srt/speculative/jumpspec_head.py
 new file mode 100644
-index 00000000..325761e1
+index 00000000..424bcbb3
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_head.py
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,202 @@
 +# Copyright 2026 SGLang Team
 +# Licensed under the Apache License, Version 2.0.
-+# The gated transition and its scoring are adapted from Tencent/DSpine (Apache-2.0).
++# The gated transition and its scoring are adapted from
++# https://github.com/Tencent/DSpine (Apache-2.0)
++# Copyright (C) 2026 Tencent
 +"""JumpSpec's refinement head.
 +
 +The draft layers propose all slots in parallel, so a slot does not know which token
@@ -1907,7 +1909,7 @@ index 0e98bb3b..f25f3f5d 100644
  
 diff --git a/test/registered/spec/jumpspec/test_jumpspec.py b/test/registered/spec/jumpspec/test_jumpspec.py
 new file mode 100644
-index 00000000..ff2a0680
+index 00000000..73ec651b
 --- /dev/null
 +++ b/test/registered/spec/jumpspec/test_jumpspec.py
 @@ -0,0 +1,140 @@
@@ -1938,7 +1940,7 @@ index 00000000..ff2a0680
 +)
 +
 +# A dense target and a hybrid one, whose recurrent state must survive the draft pass.
-+# TODO(ms-choi-126): the public adapter repo IDs.
++# Each variable names an adapter: a local folder or a Hub repository.
 +ADAPTERS = {
 +    "Qwen/Qwen3-4B": os.environ.get("SGLANG_TEST_JUMPSPEC_QWEN3_4B", ""),
 +    "Qwen/Qwen3.8-27B": os.environ.get("SGLANG_TEST_JUMPSPEC_QWEN3_8_27B", ""),
@@ -1947,7 +1949,7 @@ index 00000000..ff2a0680
 +# Verify and plain decode use different kernel shapes, so near-ties can flip late
 +# in a greedy sequence.
 +PARITY_TOKENS = 32
-+# TODO(ms-choi-126): set close to the measured value.
++# A loose lower bound on the tokens per verification.
 +MIN_ACCEPT_LENGTH = 2.0
 +PROMPTS = (
 +    "Question: A robe takes 2 bolts of blue fiber and half that much white fiber. "

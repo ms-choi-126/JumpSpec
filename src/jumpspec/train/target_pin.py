@@ -1,20 +1,10 @@
-"""The target snapshot must be the pinned revision, checked file by file against ``configs/target_files.json``,
-not by its directory name alone.
+"""Checks that the target's weights are those of the pinned revision (``configs/target_files.json``).
 
-What is read (``check_target``): every ``*.safetensors`` in the dir (the loader reads them all) and ``config.json``
-(plus ``model.safetensors.index.json`` when pinned). The set of safetensors must equal the pinned set (an extra or a
-missing shard is refused), every file must have its pinned size, and ``config.json`` / the index must match their
-pinned sha256. ``full=True`` (``make_configs``, once) also hashes every weight file (~52 GB). A symlink into an HF
-hub cache whose blob is named by the pinned sha256 is counted as cheap extra evidence; a blob named otherwise is not
-refused on its name (hf_xet caches do not name blobs by the file's sha256), as only the content hash decides identity.
-Tokenizer and chat
-template files are not read by the trainer, so a dir whose weights and config are those of the pin passes even if
-it was assembled from another revision with the same weight blobs (symlinks are followed). A dir named like an HF
-hub snapshot of another commit (40 hex chars) is refused outright.
+:func:`check_target` compares the names and sizes of the safetensors files and the sha256 of ``config.json`` and of the
+index. ``full=True`` also hashes the weight files (about 52 GB); ``make_configs`` does this once.
 
-``target_check`` in the trainer config: ``"pins"`` (default; the only value real training accepts), ``"name"`` (the
-directory-name rule only: an override for a smoke, recorded in the run manifest; ``make_configs`` puts it in
-``smoke.json`` only, and the trainer refuses it for any config that is not a smoke), ``"none"`` (tests: tiny models).
+``target_check`` in the trainer config: ``"pins"`` (default) runs this check. ``"name"`` compares only the directory
+name and is meant for short test runs. ``"none"`` is for the unit tests.
 """
 
 from __future__ import annotations
@@ -53,7 +43,7 @@ def check_name(snap: Path, revision: str = TARGET_REVISION) -> None:
 
 
 def check_target(snap, revision: str = TARGET_REVISION, *, full: bool = False, pins: Path = PINS) -> dict:
-    """Refuse a target dir that is not the pinned revision (module docstring); returns the record for the manifest."""
+    """Compare a target directory with the pinned revision; returns the record for the manifest."""
     snap = Path(snap)
     check_name(snap, revision)
     want = pinned_files(pins, revision)
@@ -69,10 +59,10 @@ def check_target(snap, revision: str = TARGET_REVISION, *, full: bool = False, p
             raise ValueError(f"{p}: missing (pinned {n})")
         if p.stat().st_size != int(v["size"]):
             raise ValueError(f"{p}: {p.stat().st_size} bytes, pinned {v['size']}")
-        if p.is_symlink():            # a blob named by the pinned sha256: cheap evidence; any other name proves nothing
+        if p.is_symlink():            # in a hub cache, often named by its sha256
             if p.resolve().name == v["sha256"]:
                 blobs += 1
-            else:                     # hf_xet / other caches: the name is not the content's sha256, never refused on it
+            else:                     # hf_xet and other caches name blobs differently
                 other_names += 1
         if n in SMALL or full:
             got = _sha(p)
@@ -80,7 +70,8 @@ def check_target(snap, revision: str = TARGET_REVISION, *, full: bool = False, p
                 raise ValueError(f"{p}: sha256 {got[:12]} != pinned {v['sha256'][:12]}")
             hashed += 1
     return {"mode": "pins", "revision": revision, "files_checked": len(want), "sha256_checked": hashed,
-            "blob_names_checked": blobs, "blob_names_not_sha256": other_names, "weights_sha256_verified": bool(full), "pins_sha256": _sha(Path(pins))}
+            "blob_names_checked": blobs, "blob_names_not_sha256": other_names, "weights_sha256_verified": bool(full),
+            "pins_sha256": _sha(Path(pins))}
 
 
 def check(cfg: dict, *, full: bool = False, pins: Path = PINS) -> dict:

@@ -19,16 +19,16 @@ def test_export(tmp_path):
                              "ckpt": "/private/path"}}]}})
     cfg = export(tmp_path, tmp_path / "out")
     assert cfg == json.loads((tmp_path / "out/jumpspec_config.json").read_text())
-    assert cfg["draft_start_layer"] == model.L0 and cfg["num_hidden_layers"] == model.n
+    assert cfg["draft_start_layer"] == model.join_layer and cfg["num_hidden_layers"] == model.n
     assert cfg["block_size"] == model.block and cfg["lora_scale"] == model.alpha / model.rank
 
     left = load_file(tmp_path / "out/model.safetensors")
     head = {f"readouts.{model.n - 1}.weight": "readout", f"writes.{model.n - 1}.weight": "write"}
     for name, value in model.trainable().items():
-        if name.startswith("r_lc."):
-            name = name.removeprefix("r_lc.")
+        if name.startswith("refine_head."):
+            name = name.removeprefix("refine_head.")
             name = "head." + head.get(name, name.removesuffix(".weight"))
-        name = name.removeprefix("target.").replace("late_bonus.", "bonus.")
+        name = name.removeprefix("target.").replace("bonus_projection.", "bonus.")
         assert torch.equal(left.pop(name), value.detach()), name
     assert sorted(left) == ["head.basis.check_codes", "head.basis.check_tokens", "head.basis.directions",
                             "head.basis.mean", "head.basis.values"]

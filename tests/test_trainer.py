@@ -62,11 +62,11 @@ def test_lr_schedules():
     assert c2["epoch_schedule"] == "continual" and c2["lr_restart"] == continual_config(base, E)["lr_restart"]
     rs = c2["lr_restart"]
     assert c2["steps"] == 4 * E and rs["warmup"] == 10 and c2["checkpoint_steps"] == [1000, 2000, 3000, 4000]
-    assert c2["r_lc_lr"] == 6e-4 and c2["lr"] == 3e-4
-    # the lr actually applied to each group at the cycle peak: base 3e-5, lora_b x16, R_LC 6e-5
+    assert c2["refine_head_lr"] == 6e-4 and c2["lr"] == 3e-4
+    # the lr actually applied to each group at the cycle peak: base 3e-5, lora_b x16, refinement head 6e-5
     ps = [torch.nn.Parameter(torch.zeros(1)) for _ in range(3)]
     opt = torch.optim.AdamW([{"params": [ps[0]], "lr_mult": 1.0}, {"params": [ps[1]], "lr_mult": 16.0},
-                             {"params": [ps[2]], "lr_mult": c2["r_lc_lr"] / c2["lr"]}], lr=1.0)
+                             {"params": [ps[2]], "lr_mult": c2["refine_head_lr"] / c2["lr"]}], lr=1.0)
     set_lr(opt, c2, E + 10)
     assert [abs(g["lr"] - want) < 1e-18 for g, want in zip(opt.param_groups, (3e-5, 4.8e-4, 6e-5))] == [True] * 3
     for k in range(3):
@@ -89,7 +89,7 @@ def _cos(peak: float, warm: int, cyc: int, v: int) -> float:
 
 
 def test_epoch_schedules_applied_group_lrs():
-    """The lr AdamW applies to each group (the real optimizer_groups: base, lora_b x16, R_LC x r_lc_lr / lr = 2) at
+    """The lr AdamW applies to each group (the real optimizer_groups: base, lora_b x16, refinement head x refine_head_lr / lr = 2) at
     steps E-1, E, E+100, E+199, E+200, 2E-1 under both epoch_schedule values, against the formula written out.
     restart (the default) repeats the epoch-1 schedule in every epoch, bit for bit; continual starts lower."""
     base = {"target_snapshot": "x", "train_data": "x", "heldout_data": "x", "steps": 1000, "grad_clip": 1.0}
@@ -104,7 +104,7 @@ def test_epoch_schedules_applied_group_lrs():
             raise AssertionError(f"epochs={n!r} must be refused")
         except ValueError:
             pass
-    named = {n: torch.nn.Parameter(torch.zeros(2)) for n in ("blk.lora_a", "blk.lora_b", "slot_embed", "r_lc.w")}
+    named = {n: torch.nn.Parameter(torch.zeros(2)) for n in ("blk.lora_a", "blk.lora_b", "slot_embed", "refine_head.w")}
     m = Masters(named)
     cases = {"restart": (3e-4, 200), "continual": (3e-5, 10)}
     for sched, (peak, warm) in cases.items():
@@ -150,8 +150,8 @@ def _gloo(world, cfg, root, name):
 
 
 def test_world_size_invariance(tmp_path):
-    """The batch plan splits the 4 sequences of a step evenly (world 2: 2 per rank, world 4: 1); world 3 (uneven, the
-    source allowed it) is refused (tests/test_world_resume.py)."""
+    """The batch plan splits the 4 sequences of a step evenly (world 2: 2 per rank, world 4: 1); world 3 does not
+    split them (tests/test_world_resume.py)."""
     _data(tmp_path)
     cfg = tiny_cfg(tmp_path, steps=2)
     ref = _gloo(1, cfg, tmp_path, "inv")
@@ -159,8 +159,8 @@ def test_world_size_invariance(tmp_path):
         got = _gloo(world, cfg, tmp_path, "inv")
         for n, t in ref["masters"].items():
             close(got["masters"][n], t, 1e-11, f"world {world}: {n}")
-        assert json.dumps(got["drv"]) is not None
-        for a, b in zip(got["drv"]["ema"], ref["drv"]["ema"]):
+        assert json.dumps(got["norm"]) is not None
+        for a, b in zip(got["norm"]["ema"], ref["norm"]["ema"]):
             assert (a is None and b is None) or abs(a - b) < 1e-11
 
 
@@ -172,7 +172,7 @@ def test_resume_is_bit_identical(tmp_path):
     b = run(dict(cfg), str(tmp_path / "b"), resume=True)
     for n, t in a["masters"].state_dict().items():
         assert torch.equal(t, b["masters"].state_dict()[n]), n
-    assert a["drv_norm"] == b["drv_norm"] and a["drv_norm_hc"] == b["drv_norm_hc"]
+    assert a["norm_state"] == b["norm_state"] and a["aux_norm_state"] == b["aux_norm_state"]
 
 
 def test_continue_epochs_inherit_state(tmp_path):
@@ -197,16 +197,12 @@ def test_continue_epochs_inherit_state(tmp_path):
         pass
 
 
-def test_hc_fork_required():
-    """The HC fork (x_L0[e], weight 1.0) trains the published decode rule fork=accepted: anything else is refused."""
+def test_the_auxiliary_weight_is_fixed():
     base = {"target_snapshot": "x", "train_data": "x", "heldout_data": "x", "steps": 10}
-    assert validate(base)["hc_forks"] == 1 and validate(base)["hc_fork_weight"] == 1.0
-    for bad in ({"hc_forks": 0}, {"hc_forks": 2}, {"hc_fork_weight": 0.5}):
-        try:
-            validate(dict(base, **bad))
-            raise AssertionError(f"{bad} must be refused")
-        except ValueError as e:
-            assert "decode rule" in str(e)
+    assert validate(base)["aux_weight"] == 1.0
+    for weight in (0.0, 0.5, 2.0):
+        with pytest.raises(ValueError, match="aux_weight"):
+            validate(dict(base, aux_weight=weight))
 
 
 @pytest.mark.parametrize("interrupted", [2, 4])
@@ -239,25 +235,25 @@ def test_a_resume_runs_the_evaluation_that_was_interrupted(tmp_path, monkeypatch
         assert evals("cut") == evals("whole") and [r["step"] for r in evals("cut")] == [2, 4]
 
 
-def test_resume_reuses_the_saved_r_lc_basis(tmp_path):
-    """Resume / continue rebuild R_LC from the checkpoint's basis (attach_from_checkpoint), never from the head."""
-    import jumpspec.model.rlc as RLC
+def test_resume_reuses_the_saved_head_basis(tmp_path):
+    """A resumed run rebuilds the refinement head from the basis in the checkpoint, not from the LM head."""
+    import jumpspec.model.refinement_head as HEAD
 
     _data(tmp_path)
     cfg = tiny_cfg(tmp_path, steps=4, ckpt_every=2)
     run(cfg, str(tmp_path / "a"), stop_after=2)
-    saved = torch.load(tmp_path / "a/ckpt-00000002/adapters.pt", weights_only=True)["r_lc"]["basis"]
-    real = RLC.build_transfer_basis
+    saved = torch.load(tmp_path / "a/ckpt-00000002/adapters.pt", weights_only=True)["refine_head"]["basis"]
+    real = HEAD.build_transfer_basis
 
-    def refuse(*a, **k):
+    def recomputed(*a, **k):
         raise AssertionError("the basis was recomputed on resume")
 
-    RLC.build_transfer_basis = refuse
+    HEAD.build_transfer_basis = recomputed
     try:
         res = run(cfg, str(tmp_path / "a"), resume=True)
     finally:
-        RLC.build_transfer_basis = real
-    now = res["model"].r_lc.basis.state()
+        HEAD.build_transfer_basis = real
+    now = res["model"].refine_head.basis.state()
     assert set(now) == set(saved) and all(torch.equal(now[k], saved[k]) for k in saved)
 
 

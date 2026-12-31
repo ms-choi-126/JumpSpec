@@ -2,10 +2,10 @@
 
     gdn_shared   the GDN state after row p: one triangular solve per 64-row stretch of the context, kept on the
                  sequence's context record and shared by every anchor that ends in it (gdn.states_at solves the
-                 stretch again for every anchor). Bit-equal gradient on the 27B
+                 stretch again for every anchor).
     compiled     each layer of HybridLM.rows as one ``torch.compile``d function, so its small float32 steps fuse
-    accept_fused the 2k sums of drv_loss.accept_dense in one compiled pass over the vocabulary
-    hc_unique    jumpspec_step: each distinct accepted end of the HC fork once, with its count
+    accept_fused the 2k sums of distill_loss.accept_dense in one compiled pass over the vocabulary
+    aux_unique   each distinct auxiliary block once, with its count (jumpspec_step)
 
 ``use(opts)`` switches the process; ``use(())`` restores the plain code. The plain code is not changed by this file.
 """
@@ -16,11 +16,11 @@ import torch.nn.functional as F
 
 from jumpspec.model import gdn as G
 from jumpspec.model import hybrid as HY
-from jumpspec.train import drv_loss as DRV
+from jumpspec.train import distill_loss as LOSS
 
-OPTS = ("gdn_shared", "compiled", "accept_fused", "hc_unique")
+OPTS = ("gdn_shared", "compiled", "accept_fused", "aux_unique")
 W = G.BOUNDARY
-ORIG = dict(state=HY.gdn_state_at, rows=HY.HybridLM.rows, accept=DRV.accept_dense)
+ORIG = dict(state=HY.gdn_state_at, rows=HY.HybridLM.rows, accept=LOSS.accept_dense)
 
 
 # ---- states
@@ -142,18 +142,18 @@ def max_sums(p, q, t):
 
 
 def accept_dense(p, q, kp, kq):
-    s, first = DRV.candidate_union(kp, kq)
+    s, first = LOSS.candidate_union(kp, kq)
     px, qx = p.gather(-1, s), q.gather(-1, s)
-    ok, t = DRV.accept_terms(px, qx, first)
+    ok, t = LOSS.accept_terms(px, qx, first)
     f, both = FN["now"]["accept"](p, q, t)
     A = torch.where(ok, px / torch.where(ok, f, torch.ones_like(f)), torch.zeros_like(px)).sum(-1)
     return A, (both - torch.where(ok, torch.minimum(px, qx), torch.zeros_like(px)).sum(-1)).clamp_min(0.0)
 
 
 ENV = "JUMPSPEC_SPEED"
-SETS = {"off": {"speed_opts": []}, "on": {"speed_opts": list(OPTS), "mask_chunk": 256, "propose_chunk": 512, "tail_chunk": 512},
-        "nocompile": {"speed_opts": ["gdn_shared", "hc_unique"], "mask_chunk": 256,
-                      "propose_chunk": 512, "tail_chunk": 512}}
+SETS = {"off": {"speed_opts": []}, "on": {"speed_opts": list(OPTS), "mask_chunk": 256, "propose_chunk": 512, "verify_chunk": 512},
+        "nocompile": {"speed_opts": ["gdn_shared", "aux_unique"], "mask_chunk": 256,
+                      "propose_chunk": 512, "verify_chunk": 512}}
 
 
 def from_env(value) -> dict:
@@ -182,4 +182,4 @@ def use(opts, compile: bool = True) -> None:
     FN["now"] = FN[compile]
     HY.gdn_state_at = state_at if "gdn_shared" in opts else ORIG["state"]
     HY.HybridLM.rows = rows if "compiled" in opts else ORIG["rows"]
-    DRV.accept_dense = accept_dense if "accept_fused" in opts else ORIG["accept"]
+    LOSS.accept_dense = accept_dense if "accept_fused" in opts else ORIG["accept"]

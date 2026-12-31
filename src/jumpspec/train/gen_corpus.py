@@ -1,49 +1,31 @@
 #!/usr/bin/env python3
-"""Generate the target's own responses for NEW prompts with the earlier pool's exact generation recipe.
+"""Generate the target's answers to new prompts.
 
-Responses of an earlier generation run with the same weights and the same recipe (the "pool") are reused as they are.
-Prompts that are not in the pool are generated here and written in the same row and ledger format, so
-``prepare_data.py --extra-gen`` reads both. Without a pool, skip step 1 and leave out ``--pool-index``.
+Answers of an earlier run with the same weights and settings (the "pool") can be reused. New prompts are generated here
+in the same format, so ``prepare_data.py --extra-gen`` reads both. Without a pool, skip step 1 and leave out
+``--pool-index``.
 
 A prompt row is one JSON line: ``{"id": "a-1", "category": "math", "conversations": [{"role": "user", "content":
 "..."}]}``. ``category`` is chat, stem, math or code, and prepare_data.py needs it.
 
-    # 1. the pool's prompt index (once; CPU)
+    # 1. the prompts of the pool (once, CPU)
     python -m jumpspec.train.gen_corpus pool-index --pool POOL/pool.jsonl --out pool_index.json.gz
-    # 2. the new prompts minus the pool, split round-robin into one input per GPU (CPU)
-    python -m jumpspec.train.gen_corpus plan --prompts new_prompts.jsonl [more.jsonl ...] --pool-index pool_index.json.gz \
-        --out-dir GEN --shards 4
-    # 2b. the prompt template / length check of step 3, on the CPU (refuses before any GPU is used)
-    python -m jumpspec.train.gen_corpus precheck --input GEN/in-*.jsonl --model SNAPSHOT_DIR_AT_37561816 --out GEN/precheck.json
-    # 3. one generation process per GPU (vLLM offline, TP1; --resume continues at the last chunk)
-    CUDA_VISIBLE_DEVICES=0 python -m jumpspec.train.gen_corpus generate --input GEN/in-0.jsonl --output GEN/out-0.jsonl \
-        --model SNAPSHOT_DIR_AT_37561816
-    # 4. prepare_data.py ... --extra-gen GEN/out-*.jsonl
+    # 2. the new prompts that are not in the pool, one input file per GPU (CPU)
+    python -m jumpspec.train.gen_corpus plan --prompts new_prompts.jsonl [more.jsonl ...] \
+        --pool-index pool_index.json.gz --out-dir GEN --shards 4
+    # 3. check the prompts' template and length (CPU)
+    python -m jumpspec.train.gen_corpus precheck --input GEN/in-*.jsonl --model SNAPSHOT_DIR_AT_37561816 \
+        --out GEN/precheck.json
+    # 4. one process per GPU; --resume continues at the last chunk
+    CUDA_VISIBLE_DEVICES=0 python -m jumpspec.train.gen_corpus generate --input GEN/in-0.jsonl \
+        --output GEN/out-0.jsonl --model SNAPSHOT_DIR_AT_37561816
+    # 5. prepare_data.py ... --extra-gen GEN/out-*.jsonl
 
-The recipe (``RECIPE``):
+The settings are in ``RECIPE``: vLLM, greedy, thinking off, no system prompt, at most 16384 new tokens. Every assistant
+turn of a conversation is one request. Answers that reach the token limit, are empty or hold a think marker are dropped.
 
-* vLLM offline ``LLM.chat`` with the model's own chat template, ``chat_template_kwargs={"enable_thinking": False}``,
-  no system prompt added; bf16, TP 1, DP 1, max_model_len 40960, max_num_seqs 256, gpu_memory_utilization 0.90,
-  seed 42, prefix caching off, ``VLLM_ENABLE_V1_MULTIPROCESSING=0``; ``SamplingParams(temperature=0.0, top_p=1.0,
-  max_tokens=16384)`` and nothing else (greedy; vLLM's defaults for everything not named: no top-k / min-p /
-  penalties, stop at the model's EOS ids, ``skip_special_tokens=True``).
-* mode all-turns: one request per assistant turn, conditioned on its original prefix (every prompt here is a
-  single user turn plus an empty assistant placeholder, which ``plan`` adds).
-* prompts whose rendering reaches max_model_len are not requested (counted in ``rejected``); requests in chunks of
-  2000 (the output and the ledger are durable at every chunk boundary).
-* a completion with finish_reason "length" (16384 tokens) is dropped (``turns_truncated``); the stored answer is
-  ``completion.text.strip()``; an empty answer or one with a think marker is rejected; nothing is backfilled.
-* ``train_max_length`` 4096 is recorded and only counts turns whose prompt + answer exceed it
-  (``turns_over_window``); the pool recorded 3072 under the same meaning.
-
-Output rows (the pool's format): the input row with ``conversations`` = prefix + the assistant turn
-``{"role": "assistant", "content": answer, "reasoning_content": ""}``, ``id = "<source id>::turn<k>"``,
-``source_id``, ``turn_index`` k, ``status: "success"``. The ledger ``<output>.manifest.json`` carries the settings,
-counts and the generation packages (vllm, torch, transformers, tokenizers versions).
-
-Not reproducible bit for bit, by nature: greedy decoding in bf16 depends on the batch composition and the kernels
-(vLLM version, GPU), so a prompt generated here can differ from what the pool's run would have written at a near-tie.
-The recipe is the same; the record says which engine ran.
+``<output>.manifest.json`` records the settings, the counts and the package versions. Greedy decoding in bf16 depends on
+the batch and on the vLLM version, so a second run can differ in a few answers.
 """
 
 from __future__ import annotations
@@ -145,7 +127,7 @@ def plan(prompt_files: Sequence[str], index: dict, out_dir: str, shards: int,
                                                                      set(index["source_ids"]))
     out = Path(out_dir)
     if held := sorted(p.name for p in out.glob("*") if p.name == "plan.json" or p.name.startswith(("in-", "out-"))):
-        raise SystemExit(f"REFUSING: {out} holds an earlier plan ({', '.join(held[:3])}). Give a new folder.")
+        raise SystemExit(f"{out} holds an earlier plan ({', '.join(held[:3])}). Give a new folder.")
     out.mkdir(parents=True, exist_ok=True)
     files = [open(out / f"in-{k}.jsonl", "w", encoding="utf-8") for k in range(shards)]
     counts = {"read": 0, "skipped_in_pool_by_hash": 0, "skipped_in_pool_by_id": 0, "skipped_duplicate": 0,
@@ -191,8 +173,8 @@ def plan(prompt_files: Sequence[str], index: dict, out_dir: str, shards: int,
         for f in files:
             f.close()
     if uncategorized and only_ids is None:
-        print(f"WARNING: {uncategorized} prompts have no 'category' of {', '.join(OWN_CATEGORIES)}. prepare_data refuses "
-              f"them unless --nemotron-dir or --codealpaca names their category", file=sys.stderr)
+        print(f"WARNING: {uncategorized} prompts have no 'category' of {', '.join(OWN_CATEGORIES)}. prepare_data "
+              f"stops at them unless --nemotron-dir or --codealpaca names their category", file=sys.stderr)
     rec = {"prompt_files": [{"name": Path(p).name, "sha256": sha256_file(p)} for p in prompt_files],
            "pool": index["pool"], "pool_sha256": index["pool_sha256"], "counts": counts,
            "inputs": [{"file": f"in-{k}.jsonl", "sha256": sha256_file(out / f"in-{k}.jsonl")} for k in range(shards)],
@@ -302,8 +284,8 @@ def precheck(tokenizer, requests, max_model_len: int) -> tuple[list, int, int]:
         try:
             text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
         except Exception as e:                       # jinja2's error does not say which prompt it is
-            raise SystemExit(f"input line {item[0] + 1}, answer at turn {item[1] + 1}: the target's template refuses the "
-                             f"messages before it: {e}") from e
+            raise SystemExit(f"input line {item[0] + 1}, answer at turn {item[1] + 1}: the target's template raised an "
+                             f"error on the messages before it: {e}") from e
         try:
             if qwen38_prompt_reference(msgs, enable_thinking=False) != text:
                 mismatch += 1
@@ -324,7 +306,7 @@ def generate(args: argparse.Namespace, engine=None) -> int:
     if out_path.suffix != ".jsonl":
         raise SystemExit("--output must end in .jsonl")
     if out_path.exists() and not args.resume:
-        raise SystemExit(f"refusing to overwrite {out_path}; --resume to continue it")
+        raise SystemExit(f"{out_path} exists. Pass --resume to continue it")
     manifest_path = out_path.with_name(out_path.name + ".manifest.json")
     rows, input_sha = read_rows(in_path)
     R = RECIPE
@@ -345,7 +327,7 @@ def generate(args: argparse.Namespace, engine=None) -> int:
         st0 = json.loads(manifest_path.read_text())
         differs = [k for k, v in settings.items() if (st0.get("settings") or {}).get(k) != v]
         if differs:
-            raise SystemExit(f"refusing to resume {out_path}: settings differ in {differs}")
+            raise SystemExit(f"cannot resume {out_path}: settings differ in {differs}")
         size0 = out_path.stat().st_size if out_path.exists() else 0
         if size0 < int(st0.get("bytes_written", 0)):
             raise SystemExit(f"{out_path} is shorter than the ledger's bytes_written")
@@ -356,7 +338,7 @@ def generate(args: argparse.Namespace, engine=None) -> int:
                     content.update(block)
                     left -= len(block)
         if st0.get("output_sha256") not in (None, content.hexdigest()):         # None: an older generator
-            raise SystemExit(f"refusing to resume {out_path}: its content is not what its ledger describes")
+            raise SystemExit(f"cannot resume {out_path}: its content is not what its ledger describes")
         if (st0.get("status") == "complete" and st0.get("requests_done") == st0.get("requests_total")
                 and size0 == st0.get("bytes_written")):
             n_req, n_out = int(st0["requests_total"]), int(st0.get("turns_regenerated", 0))
@@ -378,9 +360,9 @@ def generate(args: argparse.Namespace, engine=None) -> int:
         state = json.loads(manifest_path.read_text())
         differs = [k for k, v in settings.items() if (state.get("settings") or {}).get(k) != v]
         if differs:
-            raise SystemExit(f"refusing to resume {out_path}: settings differ in {differs}")
+            raise SystemExit(f"cannot resume {out_path}: settings differ in {differs}")
         if int(state.get("requests_total", -1)) != len(requests):
-            raise SystemExit("refusing to resume: the request list differs from the ledger's")
+            raise SystemExit("cannot resume: the request list differs from the ledger's")
         done_bytes = int(state["bytes_written"])
         size = out_path.stat().st_size if out_path.exists() else 0        # none yet: stopped right after the ledger
         if size < done_bytes:
@@ -450,7 +432,7 @@ def generate(args: argparse.Namespace, engine=None) -> int:
 def precheck_inputs(inputs: Sequence[str], model: str, allow_changed: bool = False, tokenizer=None) -> dict:
     """The generator's prompt check on the CPU, before any GPU is used: every request of every input rendered with
     the target's template (as the engine renders it) and compared with the pool's template (reference renderer),
-    and its length against max_model_len. A mismatch refuses unless ``allow_changed`` (regenerated pool rows)."""
+    and its length against max_model_len. A mismatch is an error unless ``allow_changed`` (regenerated pool rows)."""
     if tokenizer is None:
         check_model_dir(model, False)
         import transformers
@@ -520,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--verify-weights", action="store_true", help="hash all 18 weight shards against the pool's")
     c.add_argument("--template-changed", action="store_true",
                    help="regeneration of pool rows whose prompt renders differently under the target's template "
-                        "(--only-ids of plan): count reference-renderer mismatches instead of refusing")
+                        "(--only-ids of plan): count reference-renderer mismatches instead of stopping")
     d = sub.add_parser("precheck", help="the prompt template / length check of `generate`, on the CPU")
     d.add_argument("--input", nargs="+", required=True)
     d.add_argument("--model", required=True, help="the target snapshot (only its tokenizer files are read)")

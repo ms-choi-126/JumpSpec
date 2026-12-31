@@ -126,9 +126,9 @@ def test_name_override_and_smoke_only_corpus_are_smoke_only(tmp_path):
     cfg = tiny_cfg(tmp_path, steps=2, corpus_check="corpus600k", corpus_manifest_sha256=_sha(man))
     try:
         run(cfg, tmp_path / "out_e1")
-        raise AssertionError("a SMOKE-ONLY corpus must be refused for a non-smoke config")
+        raise AssertionError("a corpus for short tests was accepted by another config")
     except ValueError as e:
-        assert "SMOKE-ONLY" in str(e)
+        assert "only a smoke config" in str(e)
     run(dict(cfg, smoke=True), tmp_path / "out_smoke")
     rec = json.loads((tmp_path / "out_smoke" / "manifest.json").read_text())["run"]
     assert rec["smoke"] and rec["corpus_smoke_only"]

@@ -1,38 +1,24 @@
-"""The DRV loss of JumpSpec's final recipe (backbone terms + R_LC's refined terms) and its step normaliser.
+"""Reach-weighted distillation: the loss of a drafted block, and its normalizer.
 
-The released recipe: T = 1 term "soft_ce", agreement top-k 16 per
-side, refinement by the R_LC head (top-16 candidates of the block's own logits, senders ids[e + 1 + m]), refined
-weight 2.262235, mass threshold 1e-4, mix pi = (0.5, 0.5). Other switches (the "tv" T = 1 term, R1's
-aligned candidates, the bonus broadcast, the DSpine loss form, the eval-only W1 / calibration) are not ported.
+For slot m of a block after the accepted boundary e, p is the target's distribution at position e + 1 + m, q the
+drafter's, and y = ids[e + 2 + m] the label. The loss has one term for greedy decoding (temperature 0) and one for
+sampling (temperature 1):
 
-Notation (anchor = round endpoint e, slot m): p = the frozen target's softmax at row e + 1 + m (the teacher),
-y = ids[e + 2 + m] (the label), q = softmax(z) of the MASK logits z.
+    l0 = -log q(y)        a0 = q(y)
+    l1 = H(p, q)          a1 = A(p, q) = sum_{x in S} p_x / F(p_x / q_x),  F(t) = sum_y max(p_y, t q_y)
+    loss = sum_t (pi_t / rho_t) r_t l_t,   r_t = the product of a_t over the earlier slots
 
-    l0 = -log q(y)        l1 = H(p, q) = -sum_x p_x log q_x
-    a0 = q(y)             a1 = A(p, q) = sum_{x in S} p_x / F(p_x / q_x),  F(t) = sum_y max(p_y, t q_y)
-                          S = topk(p, 16) U topk(q, 16) (an x with p_x = 0 or q_x <= 1e-30 adds 0)
-    r0_m = prod_{i<m} a0_i,  r1_m = prod_{i<m} a1_i      reach (detached) times the supervision mask
-    row loss = c0 l0 + c1 l1,  c_t = (pi_t / rho_t) r_t
+a_t is the agreement factor, r_t the reach weight (no gradient flows through it), pi_t the temperature weight and rho_t
+the normalizer. S holds the 16 most likely tokens of p and of q.
 
-The backbone's gradient with respect to z is formed in the forward (a custom autograd function):
-d loss / d z_v = (c0 + c1 sum p) q_v - c1 p_v - c0 [v = y].
+The refinement head has the same two terms over its 16 candidates (:func:`refine_terms`), with its own reach weights and
+normalizers. They are weighted by ``refine_head_loss_weight``. The temperature-0 term counts only where y is a
+candidate, the temperature-1 term only where the target's mass on the candidates exceeds
+``refine_head_mass_threshold``.
 
-Refined terms (``refine_terms``, float64 over the K candidates C = top-K of z): q~ = softmax of the refined scores
-over C; l0~ = -log q~(y) where y is in C ("covered"), l1~ = H(p^, q~) with p^ the teacher renormalised over C where
-the teacher's full mass on C exceeds the threshold ("eligible"); a0~ = q~(y) (0 if not covered), a1~ = A(p, q~)
-exact (q~ is 0 outside C); their own reach weights; coefficients (w pi_t / rho_{t+2}) r~_t times cov / elig.
-
-Normalisation (what the caller scales by). :func:`chunk_loss` returns a SUM over its rows. The trainer
-backpropagates every chunk's sum (committed block and HC fork alike) into the same gradient and, after the step,
-multiplies the summed gradient by 1 / N, N = the step's valid-slot count of the COMMITTED block, all ranks (``stats.n_valid``
-all-reduced; the HC fork's slots are the committed block's slots and are not counted again). rho per term comes from
-:func:`norm_used` of the normaliser state BEFORE the step (``drv_norm`` for the committed block, ``drv_norm_hc`` for
-the HC fork), and after the step :func:`norm_update` moves each state with its own all-reduced sums and its own n_valid.
-
-Sums layout (one float64 vector per chunk, add over chunks and all-reduce with SUM; the last ``N_MAX`` entries are
-maxima, reduce them with MAX): ``BASE_NAMES`` (supervised slots, covered slots, anchors), then ``SUM_NAMES`` (the
-DRV sums), then ``N_MAX`` = 1 (the largest truncation bound). :func:`accumulate` adds a chunk into a step's
-totals, :func:`step_record` makes the logged record.
+:func:`chunk_loss` returns a sum over its rows, and the trainer divides the summed gradient by the number of valid slots
+of the main block. rho_t is a running mean of the reach weight per valid slot (:func:`norm_used`, :func:`norm_update`),
+kept separately for the main and the auxiliary block.
 """
 
 from __future__ import annotations
@@ -45,9 +31,9 @@ import torch
 IGNORE = -100
 WEIGHT_REPORT_SLOTS: tuple[int, ...] = (0, 7, 14)     # the slots whose mean reach weight a record reports
 
-# The final recipe (anything else is refused by check_recipe)
-RECIPE: dict = {"loss_form": "drv", "drv_temperature_mix": [0.5, 0.5], "drv_accept_topk": 16, "drv_t1_term": "soft_ce",
-                "r_lc_topk": 16, "r_lc_refine_weight": 2.262235, "r_lc_mass_threshold": 1e-4}
+# The settings of the loss (check_recipe accepts no others)
+RECIPE: dict = {"temperature_weights": [0.5, 0.5], "accept_topk": 16, "refine_head_topk": 16,
+                "refine_head_loss_weight": 2.262235, "refine_head_mass_threshold": 1e-4}
 
 INITIAL_NORM: tuple[float, ...] = (1.0, 1.0, 1.0, 1.0)   # rho before a term's first mass: bb T=0, T=1, ref T=0, T=1
 NORM_DECAY = 0.9
@@ -65,15 +51,15 @@ SUM_NAMES: tuple[str, ...] = (
     "Rr0", "Sr0", "Rr1", "Sr1", "ra0", "ra1", "Gr", "n_elig",
     *(f"rr0_slot{m}" for m in WEIGHT_REPORT_SLOTS), *(f"rr1_slot{m}" for m in WEIGHT_REPORT_SLOTS))
 N_BASE = len(BASE_NAMES)
-N_DRV_SUMS = len(SUM_NAMES)
-N_SUMS = N_BASE + N_DRV_SUMS        # entries reduced with SUM
+N_TERM_SUMS = len(SUM_NAMES)
+N_SUMS = N_BASE + N_TERM_SUMS        # entries reduced with SUM
 N_MAX = 1                           # then entries reduced with MAX
 SUM_INDEX = {n: N_BASE + i for i, n in enumerate(SUM_NAMES)}
 BASE_INDEX = {n: i for i, n in enumerate(BASE_NAMES)}
 
 
 def check_recipe(cfg: dict) -> None:
-    """Refuse a config whose loss keys differ from the final recipe (the only one implemented)."""
+    """The loss settings of a config must be those of ``RECIPE``."""
     for k, v in RECIPE.items():
         got = cfg.get(k, v)
         if isinstance(v, list):
@@ -240,7 +226,7 @@ def accept_support(pc: torch.Tensor, qc: torch.Tensor, psum: torch.Tensor) -> to
 # The backbone terms
 
 
-class DRVRows(NamedTuple):
+class BackboneRows(NamedTuple):
     loss: torch.Tensor          # [] sum_n c0 l0 + c1 l1 (differentiable in the logits)
     ce: torch.Tensor            # [N] l0 (IGNORE rows: lse - z_0, unweighted)
     h: torch.Tensor             # [N] l1 = H(p, q)
@@ -256,7 +242,7 @@ class DRVRows(NamedTuple):
     psum: torch.Tensor
 
 
-class _DRVRows(torch.autograd.Function):
+class _BackboneRows(torch.autograd.Function):
     """Row-sliced backbone terms: the forward computes every value and the gradient with respect to the logits
     (slices of whole anchors, so each slice's reach weights are known before its gradient is formed)."""
 
@@ -322,9 +308,9 @@ class _DRVRows(torch.autograd.Function):
         return (grad * g_loss.to(grad.dtype),) + (None,) * 13
 
 
-def drv_rows(logits: torch.Tensor, labels: torch.Tensor, sup: torch.Tensor, block: int, teacher: Teacher,
-             teacher_index: torch.Tensor, scale: tuple, k: int = 16, topk: int = 16,
-             slice_rows: int = SLICE_ROWS, weight=None) -> DRVRows:
+def backbone_rows(logits: torch.Tensor, labels: torch.Tensor, sup: torch.Tensor, block: int, teacher: Teacher,
+                  teacher_index: torch.Tensor, scale: tuple, k: int = 16, topk: int = 16,
+                  slice_rows: int = SLICE_ROWS, weight=None) -> BackboneRows:
     """The backbone terms on ``N`` rows (``N / block`` anchors, anchor-major). ``logits`` ``[N, V]`` (the gradient
     flows to it), ``labels`` ``[N]`` (IGNORE rows get weight 0), ``sup`` ``[N]`` the supervision mask, ``teacher``
     with ``teacher_index`` ``[N]`` into its rows, ``scale`` = (pi0 / rho0, pi1 / rho1). ``k``: the agreement's
@@ -342,16 +328,16 @@ def drv_rows(logits: torch.Tensor, labels: torch.Tensor, sup: torch.Tensor, bloc
     valid = labels != IGNORE
     safe = torch.where(valid, labels, torch.zeros_like(labels))
     supv = sup.to(logits.device) & valid
-    out = _DRVRows.apply(logits, safe, supv, float(scale[0]), float(scale[1]), teacher.logits, teacher.lse,
-                         teacher_index, int(k), int(topk), int(slice_rows), int(block), teacher.top, weight)
-    return DRVRows(*out)
+    out = _BackboneRows.apply(logits, safe, supv, float(scale[0]), float(scale[1]), teacher.logits, teacher.lse,
+                              teacher_index, int(k), int(topk), int(slice_rows), int(block), teacher.top, weight)
+    return BackboneRows(*out)
 
 
 # --------------------------------------------------------------------------------------------------
 # The refined terms
 
 
-class RefineDRV(NamedTuple):
+class RefineRows(NamedTuple):
     loss: torch.Tensor
     l0: torch.Tensor
     l1: torch.Tensor
@@ -367,7 +353,7 @@ class RefineDRV(NamedTuple):
 
 def refine_terms(scores: torch.Tensor, cand: torch.Tensor, labels: torch.Tensor, sup: torch.Tensor,
                  teacher_cand: torch.Tensor, t_lse_rows: torch.Tensor, mass: torch.Tensor, psum: torch.Tensor,
-                 block: int, scale: tuple, threshold: float, weight=None) -> RefineDRV:
+                 block: int, scale: tuple, threshold: float, weight=None) -> RefineRows:
     """The refined terms on ``n`` slots, in float64 over the K candidates. ``scores`` ``[n, K]`` (differentiable),
     ``cand`` ``[n, K]``, ``labels`` ``[n]`` with IGNORE, ``sup`` ``[n]``, ``teacher_cand`` ``[n, K]``, ``t_lse_rows``
     ``[n]``, ``mass`` ``[n]``, ``psum`` ``[n]``, ``scale`` (s0~, s1~)."""
@@ -395,7 +381,7 @@ def refine_terms(scores: torch.Tensor, cand: torch.Tensor, labels: torch.Tensor,
         c0 = float(scale[0]) * r0 * cov
         c1 = float(scale[1]) * r1 * elig
     loss = (c0 * l0).sum() + (c1 * l1).sum()
-    return RefineDRV(loss, l0.detach(), l1.detach(), cov, elig, a0, a1, r0, r1, c0, c1)
+    return RefineRows(loss, l0.detach(), l1.detach(), cov, elig, a0, a1, r0, r1, c0, c1)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -410,22 +396,21 @@ def chunk_loss(logits: torch.Tensor, labels: torch.Tensor, teacher: Teacher, tea
 
     ``logits`` ``[A, B, V]``: the MASK rows' backbone logits (with grad); ``labels`` ``[A, B]`` (ids[e + 2 + m] or
     IGNORE); ``teacher`` + ``teacher_index`` ``[A * B]``: the target's logits at rows e + 1 + m; ``rho``: the
-    normaliser of the 4 terms (:func:`norm_used` of the state before the step); ``head``: the R_LC
-    :class:`jumpspec.model.rlc.TransferModule` (its ``refine_topk`` is K); ``pre`` ``[A, B, H]``: the MASK rows' last
-    layer output before the final norm (with grad; ``logits`` = lm_head(final_norm(pre))); ``senders`` ``[A, B]``:
-    ids[e + 1 + m] (slot 0 = the bonus); ``lm_head_weight``, ``final_norm``: the target's.
+    normaliser of the 4 terms (:func:`norm_used` of the state before the step); ``head``: the refinement head
+    :class:`jumpspec.model.refinement_head.TransferModule` (its ``refine_topk`` is K); ``pre`` ``[A, B, H]``: the MASK
+    rows' last layer output before the final norm (with grad; ``logits`` = lm_head(final_norm(pre))); ``senders``
+    ``[A, B]``: ids[e + 1 + m] (slot 0 = the bonus); ``lm_head_weight``, ``final_norm``: the target's.
 
-    The caller backpropagates ``loss_sum`` and scales the step's summed gradient by 1 / (the all-reduced committed
-    ``n_valid``) (module docstring). ``count`` ``[A]``: block i stands for ``count[i]`` identical blocks (same fork, end
-    and context, so the same loss and gradient): every sum and the loss count it that often."""
+    ``count`` ``[A]``: block i stands for ``count[i]`` identical blocks, and every sum and the loss count it that
+    often."""
     A, B, V = logits.shape
     K = int(head.refine_topk)
     sup = supervised(labels)
     s = (pi[0] / rho[0], pi[1] / rho[1])
     rw = None if count is None else count.repeat_interleave(B)
     one = 1 if rw is None else rw.to(torch.float64)
-    out = drv_rows(logits.reshape(-1, V), labels.reshape(-1), sup.reshape(-1), B, teacher, teacher_index, s,
-                   k=accept_topk, topk=K, slice_rows=slice_rows, weight=None if rw is None else rw.to(torch.float32))
+    out = backbone_rows(logits.reshape(-1, V), labels.reshape(-1), sup.reshape(-1), B, teacher, teacher_index, s,
+                        k=accept_topk, topk=K, slice_rows=slice_rows, weight=None if rw is None else rw.to(torch.float32))
     stats = stats_from_rows(out.ce, out.argmax, labels, count)
     sums = torch.zeros(N_SUMS + N_MAX, dtype=torch.float64, device=labels.device)
     flat_sup = sup.reshape(-1) & (labels.reshape(-1) != IGNORE)
@@ -444,7 +429,7 @@ def chunk_loss(logits: torch.Tensor, labels: torch.Tensor, teacher: Teacher, tea
         sums[BASE_INDEX["anchors"]] = A if count is None else count.sum()
         sums[N_SUMS] = (out.bound * sup1).max() if sup1.numel() else 0.0
     refined = head.refine(pre, senders, final_norm)
-    from jumpspec.model.rlc import candidate_scores
+    from jumpspec.model.refinement_head import candidate_scores
 
     scores = candidate_scores(refined, out.cand.view(A, B, K), lm_head_weight).reshape(-1, K)
     rt = refine_terms(scores, out.cand, labels.reshape(-1), sup.reshape(-1), out.teacher_cand,
@@ -480,14 +465,14 @@ def accumulate(total: torch.Tensor, sums: torch.Tensor) -> None:
 
 
 def all_reduce(total: torch.Tensor) -> None:
-    """All-reduce a step's sums in place (SUM, then MAX on the tail). No-op without an initialised process group."""
+    """All-reduce a step's sums in place (SUM, then MAX on the last ``N_MAX`` entries). No-op without an initialised process group."""
     import torch.distributed as dist
 
     if dist.is_available() and dist.is_initialized():
-        head, tail = total[:N_SUMS].clone(), total[N_SUMS:].clone()
-        dist.all_reduce(head)
-        dist.all_reduce(tail, op=dist.ReduceOp.MAX)
-        total[:N_SUMS], total[N_SUMS:] = head, tail
+        added, largest = total[:N_SUMS].clone(), total[N_SUMS:].clone()
+        dist.all_reduce(added)
+        dist.all_reduce(largest, op=dist.ReduceOp.MAX)
+        total[:N_SUMS], total[N_SUMS:] = added, largest
 
 
 # --------------------------------------------------------------------------------------------------
@@ -531,8 +516,7 @@ def _ratio(a: float, b: float):
 
 def step_record(sums: torch.Tensor, rho: tuple, n_valid: float, block: int, state_after: dict,
                 pi=(0.5, 0.5), refine_weight: float = 2.262235, accept_topk: int = 16) -> dict:
-    """The logged record of a DRV step from the all-reduced sums (minus
-    the replacement / alignment fields that are constant here)."""
+    """The logged record of a step from the all-reduced sums."""
     t = {n: float(sums[SUM_INDEX[n]]) for n in SUM_NAMES}
     base = {n: float(sums[BASE_INDEX[n]]) for n in BASE_NAMES}
     anchors = base["anchors"]
@@ -545,7 +529,7 @@ def step_record(sums: torch.Tensor, rho: tuple, n_valid: float, block: int, stat
     mw = mean_weights(sums, n_valid)
     nxt = norm_used(state_after)
     n_ref = base["sup_slots"]
-    rec = {"loss_form": "drv", "pi": list(pi), "objective": objective,
+    rec = {"pi": list(pi), "objective": objective,
            "objective_grad": _ratio(t["G"] + t["Gr"], n_valid),
            "bb_ce": _ratio(t["S0"], t["R0"]), "bb_h": _ratio(t["S1"], t["R1"]), "h_mean": _ratio(t["h"], t["n_sup"]),
            "a0": _ratio(t["a0"], t["n_sup"]), "a1": _ratio(t["a1"], t["n_sup"]),

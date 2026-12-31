@@ -1,41 +1,25 @@
 """The JumpSpec trainer.
 
-    torchrun --nproc_per_node G -m jumpspec.train.trainer --config CFG.json --out OUT [--resume | --resume-from CKPT]
-             [--continue-from OUT_E1/ckpt-00018627] [--stop-after N]
+    torchrun --nproc_per_node G -m jumpspec.train.trainer --config CFG.json --out OUT
+             [--resume | --resume-from CKPT | --continue-from CKPT] [--stop-after N]
 
-``--resume`` continues from OUT's latest checkpoint; ``--resume-from CKPT`` from that checkpoint (same config, any
-OUT: e.g. a copy of a run moved to another world size).
+``--resume`` continues from the last checkpoint in OUT, ``--resume-from`` from a given one with the same config, and
+``--continue-from`` starts the later epochs from the last checkpoint of the first.
 
-One optimizer step = ``seqs_per_step`` sequences (32, the global batch) over all ranks, on any number of nodes. The batch
-plan (:mod:`jumpspec.train.batch_plan`) fixes global batch = micro x accum x world: each rank runs exactly
-``seqs_per_step / world`` sequences (micro 1, accum = that count); a world size that does not split the global batch evenly
-is refused before the rendezvous, with the feasible (micro, accum) combinations printed. The rows of a step are a pure
-function of (seed, step, k) and every step checks that each of its ``seqs_per_step`` rows ran on exactly one rank.
-Per sequence :func:`jumpspec.train.jumpspec_step.sequence` backpropagates loss SUMS into the trainable tensors, which are
-added into float32 master gradients after every backward. After the step the master gradients, the block statistics,
-the DRV sums and the late-commit counters are all-reduced once; the gradient is scaled by 1 / (the committed block's
-valid-slot count over all ranks), clipped at ``grad_clip``, and AdamW steps the masters (LoRA+ groups: lora_b at
-``lora_plus_ratio``, R_LC at ``r_lc_lr / lr``); the masters are written back into the model. The DRV normalisers
-(``drv_norm``, ``drv_norm_hc``) move with the step's sums. The loss is a global sum, so the world size changes only
-the floating-point summation order.
+One optimizer step covers ``seqs_per_step`` sequences (32) over all ranks, so the number of GPUs must divide 32
+(:mod:`jumpspec.train.batch_plan`). :func:`jumpspec.train.jumpspec_step.sequence` backpropagates loss sums, which are
+added into float32 master gradients. These are reduced over the ranks, divided by the number of valid slots of the main
+block and clipped at ``grad_clip``. AdamW then updates the masters, and they are copied back into the model. The LoRA B
+matrices train at ``lora_plus_ratio`` times the learning rate, the refinement head at ``refine_head_lr``.
 
-Learning rate: linear warmup over ``warmup_steps`` then cosine to ``min_lr_ratio * lr`` at ``steps``. With
-``lr_restart`` = {from_step F, cosine_steps H, peak P, warmup W, cycle_steps C}, steps <= F follow the H-step schedule
-above and every later step is position v = (step - F - 1) mod C + 1 of its cycle: P v / W up to W, then cosine from P
-to the floor at v = C. Epochs 2-4 continue from the epoch-1 checkpoint (``--continue-from``): masters, AdamW moments,
-data and torch RNG, both DRV normalisers and the step counter are inherited; only the schedule keys
-(``SCHEDULE_KEYS``) may differ. ``epoch_schedule`` names the cycle of epochs 2-4 (:func:`epochs_config` writes it,
-:func:`validate` checks lr_restart against it): ``restart`` (the default) repeats the epoch-1 schedule in every epoch
-(P = lr, W = warmup_steps 200, C = E), so step E + v has the lr of step v; ``continual`` starts from a
-smaller peak (P 3e-5, W floor(E / 100), C = E). R_LC keeps its multiplier r_lc_lr / lr = 2 and lora_b its LoRA+ x16.
+The learning rate warms up linearly over ``warmup_steps`` and then follows a cosine to ``min_lr_ratio * lr``. The later
+epochs each repeat a cycle (``lr_restart``, written by :func:`epochs_config`). Weights, optimizer state, random states
+and normalizers carry over from the first epoch.
 
-Checkpoints ``OUT/ckpt-NNNNNNNN/``: ``adapters.pt`` (:func:`jumpspec.model.jumpspec.save_adapters`) and ``trainer.pt``
-(step, config, masters, optimizer, RNG states, DRV normalisers, the world size and batch plan it was written at). Every
-piece of the state is replicated (identical on all ranks: checked at each save), so a checkpoint resumes at ANY world
-size that splits the global batch evenly: the step counter fixes the data position, the schedule is a function of the step,
-and the per-sequence randomness comes from ``data_rng`` (the same on every rank); training draws nothing from the torch
-RNG. Multi-node: OUT must be on a filesystem every node sees (probed at start). ``metrics.jsonl``: one record per step with the step
-time, the peak GPU memory, loss, accept run, grad norm, lr, the DRV / HC / late-commit records.
+Each checkpoint ``OUT/ckpt-NNNNNNNN/`` holds ``adapters.pt`` (:func:`jumpspec.model.jumpspec.save_adapters`) and
+``trainer.pt`` (the rest of the training state). The rows and random numbers of a step do not depend on the number of
+ranks, so a run can resume on another number of GPUs. With several nodes, OUT must be on a file system that all of them
+share. ``metrics.jsonl`` gets one record per step.
 """
 
 from __future__ import annotations
@@ -86,10 +70,11 @@ from torch import nn
 
 from jumpspec.model.config import TARGET_REVISION
 from jumpspec.model.jumpspec import JumpSpec, save_adapters
+from jumpspec.model import refinement_head as HEAD
 from jumpspec.model.hybrid import HybridLM, load_hybrid
 from jumpspec.train import batch_plan as BP
-from jumpspec.train import drv_loss as DRV
-from jumpspec.train import jumpspec_step as ES
+from jumpspec.train import distill_loss as LOSS
+from jumpspec.train import jumpspec_step as STEP
 from jumpspec.train import environment as ENVIRONMENT
 from jumpspec.train import fast as FAST
 from jumpspec.train import guard as GUARD
@@ -98,24 +83,24 @@ from jumpspec.train import target_pin as TP
 from jumpspec.train.data import EpochOrder, TrainShards, assign_equal, draw_index, sequence_cost, usable_rows
 
 DEFAULTS: dict = {
-    "k": 32, "block": 15, "max_block": 16, "rank": 128, "alpha": 90.50966799187809, "late_bonus_rank": 64,
+    "k": 32, "block": 15, "max_block": 16, "rank": 128, "alpha": 90.50966799187809, "bonus_rank": 64,
     "targets": ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj", "gate_proj",
                 "up_proj", "down_proj"],
     "gdn_mode": "scan", "anchors": 512, "seqs_per_step": 32, "max_len": 4096, "mask_chunk": 64,
-    "propose_chunk": 128, "tail_chunk": 128,
+    "propose_chunk": 128, "verify_chunk": 128,
     "speed_opts": [],                   # jumpspec.train.fast: the same mathematics, faster (default none)
     "guard": None,                      # jumpspec.train.guard: go back and lower the lr when a run diverges (None: off)
     "lr": 3e-4, "warmup_steps": 200, "min_lr_ratio": 0.0, "betas": [0.9, 0.999], "adam_eps": 1e-8,
     "weight_decay": 0.0, "grad_clip": 1.0, "lora_plus_ratio": 16.0, "lr_restart": None,
     "epoch_schedule": None,             # epochs 2-4 only: restart | continual (epochs_config); None: epoch 1, or a
                                         # free lr_restart
-    "hc_forks": 1, "hc_fork_weight": 1.0, "r_lc_topk": 16, "r_lc_rank": 1024, "r_lc_message": 512,
-    "r_lc_readout_init": "pca", "r_lc_lr": 6e-4, "r_lc_refine_weight": 2.262235, "r_lc_mass_threshold": 1e-4,
-    "loss_form": "drv", "drv_temperature_mix": [0.5, 0.5], "drv_accept_topk": 16, "drv_t1_term": "soft_ce",
+    "aux_weight": 1.0, "refine_head_topk": 16, "refine_head_rank": 1024, "refine_head_message": 512,
+    "refine_head_readout_init": "pca", "refine_head_lr": 6e-4, "refine_head_loss_weight": 2.262235,
+    "refine_head_mass_threshold": 1e-4, "temperature_weights": [0.5, 0.5], "accept_topk": 16,
     "seed": 20260923, "dtype": "bfloat16", "checkpoint_steps": [], "ckpt_every": 250, "keep_last": 3, "eval_every": 1000,
     "eval_rows": 32, "eval_anchors": 64, "print_every": 1, "target_revision": TARGET_REVISION,
     "context_gdn": "auto", "tf32": False, "corpus_check": "corpus600k", "target_check": "pins", "smoke": False,
-    "corpus_manifest_sha256": None,     # make_configs writes it; the trainer refuses a config of another corpus
+    "corpus_manifest_sha256": None,     # make_configs writes it
     "dump_grad_steps": [],              # for comparisons: the reduced, normalised flat gradient (before the clip) saved
     "dump_grad_dtype": "float32",       # ... in this dtype
     "peak_probe_len": 0,                # after the last step: one extra fwd/bwd on a row tiled to this length (memory)
@@ -125,14 +110,14 @@ DEFAULTS: dict = {
 GRAD_DUMP_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 SMOKE_MAX_STEPS = 100        # a config marked smoke (make_configs: smoke.json only) is a short measurement run
 REQUIRED = ("target_snapshot", "train_data", "heldout_data", "steps")
-SPEED_KEYS = ("speed_opts", "mask_chunk", "propose_chunk", "tail_chunk")      # how the step is computed, not what
+SPEED_KEYS = ("speed_opts", "mask_chunk", "propose_chunk", "verify_chunk")      # how the step is computed, not what
 SCHEDULE_KEYS = ("steps", "lr_restart", "epoch_schedule", "checkpoint_steps", "ckpt_every", "keep_last", "eval_every",
-                 "print_every", "r_lc_lr", "guard") + SPEED_KEYS
+                 "print_every", "refine_head_lr", "guard") + SPEED_KEYS
 EPOCH_SCHEDULES = ("restart", "continual")     # the first is the default
 CONTINUAL_PEAK = 3e-5
 DEFAULT_EPOCHS = 3            # epoch2_3.json trains to 3E by default; 4 (4E) by config (make_configs --epochs 4)
 MAX_EPOCHS = 4
-RESUME_KEYS = ("ckpt_every", "keep_last", "eval_every", "print_every", "guard") + SPEED_KEYS   # may change on a plain resume too
+RESUME_KEYS = ("ckpt_every", "keep_last", "eval_every", "print_every", "guard") + SPEED_KEYS   # may change on a resume
 DTYPES = {"bfloat16": torch.bfloat16, "float32": torch.float32, "float64": torch.float64}
 
 
@@ -150,7 +135,7 @@ def validate(cfg: dict) -> dict:
     missing = [k for k in REQUIRED if k not in cfg]
     if missing:
         raise ValueError(f"missing config keys {missing}")
-    DRV.check_recipe(cfg)
+    LOSS.check_recipe(cfg)
     if cfg["gdn_mode"] not in ("scan", "split"):
         raise ValueError("gdn_mode must be 'scan' or 'split'")
     if cfg["block"] + 1 != cfg["max_block"]:
@@ -159,11 +144,10 @@ def validate(cfg: dict) -> dict:
         raise ValueError("block must be 1 to 15")
     if missing := sorted(set(DEFAULTS["targets"]) - set(cfg["targets"])):
         raise ValueError(f"targets lacks {missing}: the engines load an adapter on every projection")
-    if cfg["hc_forks"] != 1 or float(cfg["hc_fork_weight"]) != 1.0:
-        raise ValueError("hc_forks must be 1 at hc_fork_weight 1.0: the HC fork (x_L0[e]) trains the published "
-                         "decode rule fork=accepted")
+    if float(cfg["aux_weight"]) != 1.0:
+        raise ValueError("aux_weight must be 1.0")
     for key in ("steps", "warmup_steps", "anchors", "seqs_per_step", "mask_chunk", "max_len", "k", "block", "rank",
-                "late_bonus_rank", "r_lc_topk", "r_lc_rank", "r_lc_message"):
+                "bonus_rank", "refine_head_topk", "refine_head_rank", "refine_head_message"):
         v = cfg[key]
         if isinstance(v, bool) or not isinstance(v, int) or v < (0 if key == "warmup_steps" else 1):
             raise ValueError(f"{key} must be a positive integer")
@@ -245,8 +229,7 @@ def epochs_config(epoch1: dict, epoch_steps: int, epochs: int = DEFAULT_EPOCHS,
                   schedule: str = EPOCH_SCHEDULES[0]) -> dict:
     """Epochs 2 .. ``epochs`` (3 by default, at most 4) from an epoch-1 config: one cycle per epoch
     (:func:`epoch_cycle`; ``restart`` by default), saves at every epoch end, ``epoch_schedule`` recorded. Everything but
-    the schedule keys stays as in epoch 1; the R_LC multiplier r_lc_lr / lr (= 2) and LoRA+ x16 scale the cycle as they
-    scale epoch 1."""
+    the schedule keys stays as in epoch 1."""
     if isinstance(epochs, bool) or not isinstance(epochs, int) or not 2 <= epochs <= MAX_EPOCHS:
         raise ValueError(f"epochs must be 2..{MAX_EPOCHS}, not {epochs!r}")
     E = int(epoch_steps)
@@ -342,16 +325,16 @@ class Masters:
 
 
 def optimizer_groups(masters: Masters, cfg: dict) -> list[dict]:
-    """[everything else at 1, lora_b (the late bonus's too) at lora_plus_ratio, R_LC at r_lc_lr / lr], each in the
-    masters' order (the LoRA+ groups, then R_LC's own group)."""
-    is_r = [n.startswith("r_lc.") for n in masters.names]
+    """Three groups with their multiple of the learning rate, each in the masters' order: the LoRA B matrices (the
+    bonus-token projection's too) at lora_plus_ratio, the refinement head at refine_head_lr / lr, the rest at 1."""
+    is_r = [n.startswith("refine_head.") for n in masters.names]
     is_b = [n.endswith("lora_b") and not r for n, r in zip(masters.names, is_r)]
     T = masters.tensors
     groups = [{"params": [m for m, b, r in zip(T, is_b, is_r) if not b and not r], "lr_mult": 1.0},
               {"params": [m for m, b in zip(T, is_b) if b], "lr_mult": float(cfg["lora_plus_ratio"])}]
     if any(is_r):
         groups.append({"params": [m for m, r in zip(T, is_r) if r],
-                       "lr_mult": float(cfg["r_lc_lr"]) / float(cfg["lr"])})
+                       "lr_mult": float(cfg["refine_head_lr"]) / float(cfg["lr"])})
     return groups
 
 
@@ -368,33 +351,32 @@ def set_lr(opt, cfg: dict, step: int, scale: float = 1.0) -> float:
 
 
 def check_snapshot_revision(snap: Path, revision: str) -> None:
-    """An HF hub snapshot directory is named by its commit: refuse another revision of the target (the file-by-file
-    pin check is :func:`jumpspec.train.target_pin.check`, run before the load)."""
+    """An HF hub snapshot directory is named by its commit, which must be the target's revision (the file-by-file
+    check is :func:`jumpspec.train.target_pin.check`, run before the load)."""
     TP.check_name(snap, revision)
 
 
-def r_lc_state_of(ckpt: Path) -> dict | None:
-    """The R_LC checkpoint state (basis, check rows, tensors) and meta in ``ckpt/adapters.pt``, for
-    :func:`build_model`: a resumed / continued run reuses the saved basis instead of recomputing it, so the codes can never drift across a resume."""
+def refine_head_state_of(ckpt: Path) -> dict | None:
+    """The refinement head in ``ckpt/adapters.pt``, for :func:`build_model`: a resumed run uses the saved basis and does
+    not compute it again."""
     state = torch.load(Path(ckpt) / "adapters.pt", map_location="cpu", weights_only=True)
-    if "r_lc" not in state:
+    if "refine_head" not in state:
         return None
     meta = state["meta"]
-    return {"state": state["r_lc"], "meta": {k: meta[k] for k in ("r_lc_topk", "r_lc_rank", "r_lc_message",
-                                                                   "r_lc_readout_init")}}
+    return {"state": state["refine_head"], "meta": {k: meta[k] for k in HEAD.META_KEYS}}
 
 
-def build_model(cfg: dict, device, target: HybridLM | None = None, r_lc_state: dict | None = None) -> JumpSpec:
+def build_model(cfg: dict, device, target: HybridLM | None = None, refine_head_state: dict | None = None) -> JumpSpec:
     if target is None:
         snap = Path(cfg["target_snapshot"])
         check_snapshot_revision(snap, cfg["target_revision"])
         target = load_hybrid(snap, dtype=DTYPES[cfg["dtype"]], device=device)
     return JumpSpec(target, k=cfg["k"], block=cfg["block"], max_block=cfg["max_block"], rank=cfg["rank"],
-                  alpha=cfg["alpha"], bonus_rank=cfg["late_bonus_rank"], targets=cfg["targets"], seed=cfg["seed"],
+                  alpha=cfg["alpha"], bonus_rank=cfg["bonus_rank"], targets=cfg["targets"], seed=cfg["seed"],
                   gdn_mode=cfg["gdn_mode"],
-                  r_lc=dict(rank=cfg["r_lc_rank"], message=cfg["r_lc_message"], topk=cfg["r_lc_topk"],
-                            readout_init=cfg["r_lc_readout_init"]),
-                  r_lc_state=r_lc_state)
+                  refine_head=dict(rank=cfg["refine_head_rank"], message=cfg["refine_head_message"],
+                                   topk=cfg["refine_head_topk"], readout_init=cfg["refine_head_readout_init"]),
+                  refine_head_state=refine_head_state)
 
 
 def context_backend(cfg: dict, device):
@@ -505,19 +487,18 @@ def same_on_all_ranks(text: str, on: bool, device) -> bool:
     return bool(torch.equal(lo, hi))
 
 
-def refuse_everywhere(bad: bool, msg: str, on: bool, device, exc=RuntimeError) -> None:
-    """A refusal that every rank raises together (a flag all-reduced with MAX), so no rank is left waiting in a
-    collective when only some of them see the problem (one node's env, rank 0's view of OUT, ...)."""
+def raise_everywhere(bad: bool, msg: str, on: bool, device, exc=RuntimeError) -> None:
+    """An error that every rank raises together, so that no rank waits in a collective when only some see it."""
     if on:
         f = torch.tensor([1 if bad else 0], dtype=torch.int64, device=device)
         dist.all_reduce(f, op=dist.ReduceOp.MAX)
         if int(f.item()) and not bad:
-            e = exc("another rank refused to go on (its message is in its log); this rank saw no problem")
-            e.jumpspec_refusal = True
+            e = exc("another rank stopped (its message is in its log)")
+            e.jumpspec_input_error = True
             raise e
     if bad:
         e = exc(msg)
-        e.jumpspec_refusal = True
+        e.jumpspec_input_error = True
         raise e
 
 
@@ -525,10 +506,10 @@ def refuse_everywhere(bad: bool, msg: str, on: bool, device, exc=RuntimeError) -
 _PHASE = {"loop": False}
 
 
-def is_refusal(e: BaseException) -> bool:
+def is_input_error(e: BaseException) -> bool:
     """Bad input or setup found before training (config, batch plan, OUT, checkpoint, corpus, snapshot), as
     opposed to a failure (OOM, NCCL, a crash): not worth an automatic retry."""
-    return bool(getattr(e, "jumpspec_refusal", False)) or isinstance(e, (ValueError, FileExistsError,
+    return bool(getattr(e, "jumpspec_input_error", False)) or isinstance(e, (ValueError, FileExistsError,
                                                                          FileNotFoundError))
 
 
@@ -551,7 +532,7 @@ def replicas_agree(masters: "Masters", on: bool) -> bool:
 
 def shared_fs_probe(out: Path, rank: int, on: bool, device) -> None:
     """Every rank must see OUT as rank 0 writes it (rank 0 alone writes checkpoints, every rank reads them on resume):
-    rank 0 writes a random token into OUT, every rank reads it back. Refused otherwise (a node-local OUT)."""
+    rank 0 writes a random token into OUT, every rank reads it back."""
     if not on:
         return
     import secrets
@@ -566,7 +547,7 @@ def shared_fs_probe(out: Path, rank: int, on: bool, device) -> None:
             _fsync(probe)
         except OSError as e:
             werr = f"rank 0 cannot write {probe}: {e}"
-    refuse_everywhere(bool(werr), werr, on, device)
+    raise_everywhere(bool(werr), werr, on, device)
     try:
         ok = probe.read_text() == str(int(tok.item()))
     except OSError:
@@ -605,7 +586,7 @@ def latest_ckpt(out: Path) -> Path | None:
 
 
 def save_checkpoint(out: Path, step: int, model: JumpSpec, masters: Masters, opt, data_rng, cfg: dict, device,
-                    drv_state: dict, drv_state_hc: dict | None, corpus_sha256: str | None = None,
+                    norm_state: dict, aux_norm_state: dict, corpus_sha256: str | None = None,
                     run_record: dict | None = None, layout: dict | None = None, guard: dict | None = None,
                     off_schedule: bool = False) -> Path:
     """``layout``: the world size and batch plan of the run that writes it (information: any world size that splits
@@ -623,7 +604,7 @@ def save_checkpoint(out: Path, step: int, model: JumpSpec, masters: Masters, opt
     torch.save({"step": step, "config": cfg, "masters": masters.state_dict(), "optimizer": opt.state_dict(),
                 "data_rng": data_rng.bit_generator.state, "torch_rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
-                "drv_norm": drv_state, "drv_norm_hc": drv_state_hc, "corpus_sha256": corpus_sha256,
+                "norm_state": norm_state, "aux_norm_state": aux_norm_state, "corpus_sha256": corpus_sha256,
                 **({"layout": layout} if layout is not None else {}),
                 **({"guard": guard} if guard is not None else {})}, tmp / "trainer.pt")
     if off_schedule:
@@ -683,7 +664,7 @@ def load_trainer_state(path: Path, cfg: dict, masters: Masters, opt, data_rng, d
     saved = state.get("corpus_sha256")
     if saved is not None and corpus_sha256 is not None and saved != corpus_sha256:
         raise ValueError(f"{path}: trained on corpus manifest {saved[:12]}, train_data now has {corpus_sha256[:12]} "
-                         f"(another corpus): refused")
+                         f"(another corpus)")
     diff = config_diff(state["config"], cfg, SCHEDULE_KEYS if continuing else RESUME_KEYS)
     if diff:
         raise ValueError(f"{path}: config differs in {diff}"
@@ -694,14 +675,14 @@ def load_trainer_state(path: Path, cfg: dict, masters: Masters, opt, data_rng, d
             raise ValueError(f"continuing from step {state['step']} needs lr_restart.from_step = that step")
     masters.load_state_dict({k: v.to(device) for k, v in state["masters"].items()})
     opt.load_state_dict(state["optimizer"])
-    if continuing:   # the group multipliers are the new config's (R_LC: r_lc_lr / lr)
+    if continuing:   # the group multipliers are the new config's (refinement head: refine_head_lr / lr)
         for g, new in zip(opt.param_groups, optimizer_groups(masters, cfg)):
             g["lr_mult"] = new["lr_mult"]
     data_rng.bit_generator.state = state["data_rng"]
     torch.set_rng_state(state["torch_rng"])
     if state["cuda_rng"] is not None and device.type == "cuda":
         torch.cuda.set_rng_state(state["cuda_rng"], device)
-    return int(state["step"]), state["drv_norm"], state["drv_norm_hc"], state.get("layout"), state.get("guard")
+    return int(state["step"]), state["norm_state"], state["aux_norm_state"], state.get("layout"), state.get("guard")
 
 
 # --------------------------------------------------------------------------------------------------
@@ -714,29 +695,29 @@ def fixed_eval_rows(heldout: TrainShards, cfg: dict) -> list[int]:
     return sorted(int(rows[i]) for i in pick)
 
 
-def lc_record(lc: np.ndarray, block: int) -> dict:
-    rounds, starts = float(lc[0]), float(lc[1])
-    return {"rounds": int(rounds), "start_rounds": int(starts), "mean_a": float(lc[2]) / rounds if rounds else None,
-            "a_hist": [int(x) for x in lc[4:4 + block + 1]]}
+def round_record(counters: np.ndarray, block: int) -> dict:
+    rounds, starts = float(counters[0]), float(counters[1])
+    return {"rounds": int(rounds), "start_rounds": int(starts), "mean_a": float(counters[2]) / rounds if rounds else None,
+            "a_hist": [int(x) for x in counters[4:4 + block + 1]]}
 
 
 @torch.no_grad()
 def evaluate(model: JumpSpec, cfg: dict, heldout: TrainShards, rows: list[int], rank: int, world: int, on: bool,
-             rho, rho_hc) -> dict:
-    """Committed-block statistics (no grad) on fixed heldout rows, ``eval_anchors`` anchors each (fixed seeds)."""
-    sc = ES.StepConfig.from_cfg({**cfg, "anchors": cfg["eval_anchors"]})
+             rho, aux_rho) -> dict:
+    """Main block statistics (no grad) on fixed heldout rows, ``eval_anchors`` anchors each (fixed seeds)."""
+    sc = STEP.StepConfig.from_cfg({**cfg, "anchors": cfg["eval_anchors"]})
     dev = model.target.device
-    stats, lc = DRV.BlockStats.zeros(cfg["block"], dev), np.zeros(ES.N_LC)
+    stats, rounds = LOSS.BlockStats.zeros(cfg["block"], dev), np.zeros(STEP.N_ROUND)
     for j, r in enumerate(rows):
         if j % world != rank:
             continue
         ids, P = heldout.get(r)
-        o = ES.sequence(model, ids[: cfg["max_len"]], P, np.random.default_rng([0xE7A2, int(cfg["seed"]), r]), sc,
-                        rho, rho_hc, grad=False, gdn_backend=context_backend(cfg, dev))
-        stats, lc = stats + o.stats, lc + o.lc
-    vec = all_reduce(torch.cat([stats.vector(), torch.as_tensor(lc, dtype=torch.float64, device=dev)]), on)
-    st = DRV.BlockStats.from_vector(vec[: -ES.N_LC])
-    return {"event": "eval", **DRV.summarize(st), "late_commit": lc_record(vec[-ES.N_LC:].cpu().numpy(), cfg["block"])}
+        o = STEP.sequence(model, ids[: cfg["max_len"]], P, np.random.default_rng([0xE7A2, int(cfg["seed"]), r]), sc,
+                        rho, aux_rho, grad=False, gdn_backend=context_backend(cfg, dev))
+        stats, rounds = stats + o.stats, rounds + o.rounds
+    vec = all_reduce(torch.cat([stats.vector(), torch.as_tensor(rounds, dtype=torch.float64, device=dev)]), on)
+    st = LOSS.BlockStats.from_vector(vec[: -STEP.N_ROUND])
+    return {"event": "eval", **LOSS.summarize(st), "rounds": round_record(vec[-STEP.N_ROUND:].cpu().numpy(), cfg["block"])}
 
 
 START_ONLY_EVENTS = ("gdn_backend",)    # logged at every start before any step; not evidence of a trained run
@@ -757,7 +738,7 @@ class Log:
             try:
                 ev = json.loads(line).get("event")
             except ValueError:
-                return True                     # unreadable: keep refusing, never overwrite on a guess
+                return True                     # unreadable: count it as a run
             if ev not in START_ONLY_EVENTS:
                 return True
         return False
@@ -791,14 +772,13 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
     cfg = validate(cfg)
     if sum(x is not None and x is not False for x in (resume or None, continue_from, resume_from)) > 1:
         raise ValueError("resume, resume_from and continue_from are exclusive")
-    # the batch plan, before the rendezvous and the model load: a world size that does not split the global batch evenly
-    # (or a micro / accum from JUMPSPEC_MICRO_BATCH / JUMPSPEC_GRAD_ACCUM that does not fit) is refused here
+    # before the rendezvous and the model load, so that a wrong number of GPUs stops the run at once
     bplan = BP.plan_from_env(cfg["seqs_per_step"], int(os.environ.get("WORLD_SIZE", "1")))
     rank, world, on, device = init_distributed()
     local_world = local_world_size(world)
-    refuse_everywhere(world % local_world != 0,
-                      f"WORLD_SIZE {world} is not a multiple of LOCAL_WORLD_SIZE {local_world} (unequal nodes)", on,
-                      device, ValueError)
+    raise_everywhere(world % local_world != 0,
+                     f"WORLD_SIZE {world} is not a multiple of LOCAL_WORLD_SIZE {local_world} (unequal nodes)", on,
+                     device, ValueError)
     # rank-local parts sit in rank_local blocks (no collectives inside): a failure on one rank or node ends every rank
     # at the block's end instead of leaving the others in a collective until the process group timeout
     with rank_local("the start checks", on, device):
@@ -807,8 +787,7 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                 if cfg[key] == "none":
                     raise ValueError(f"{key} 'none' is accepted only in the tests (JUMPSPEC_TEST_MODE=1)")
         if device.type != "cuda" and target is None and os.environ.get("JUMPSPEC_ALLOW_CPU") != "1":
-            raise RuntimeError("no CUDA device: the trainer refuses to train the target on CPU (JUMPSPEC_ALLOW_CPU=1: "
-                               "tests)")
+            raise RuntimeError("no CUDA device (JUMPSPEC_ALLOW_CPU=1 allows the CPU, for tests)")
         if device.type == "cuda" and (forced := ENVIRONMENT.forced_precision()):
             raise RuntimeError(f"unset {', '.join(forced)}: it lowers the precision of the GDN recurrence")
     found = ENVIRONMENT.versions()
@@ -837,15 +816,15 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         if resume and src is None and again is None:
             raise FileNotFoundError(f"--resume: no checkpoint under {out}")
     if resume_from is not None:
-        refuse_everywhere(not (Path(resume_from) / "trainer.pt").exists(),
-                          f"--resume-from {resume_from}: no trainer.pt", on, device, FileNotFoundError)
-        fork = lead and latest_ckpt(out) is not None and latest_ckpt(out).resolve() != Path(resume_from).resolve()
-        refuse_everywhere(bool(fork), f"{out} already holds checkpoints; --resume-from {resume_from} would fork it: "
-                                      f"use a new OUT (or --resume)", on, device, FileExistsError)
+        raise_everywhere(not (Path(resume_from) / "trainer.pt").exists(),
+                         f"--resume-from {resume_from}: no trainer.pt", on, device, FileNotFoundError)
+        holds_another = lead and latest_ckpt(out) is not None and latest_ckpt(out).resolve() != Path(resume_from).resolve()
+        raise_everywhere(bool(holds_another), f"{out} already holds checkpoints of its own: use --resume, or a new OUT for "
+                                              f"--resume-from {resume_from}", on, device, FileExistsError)
         resume = True                               # a plain resume (same config), from that checkpoint
     if continue_from is not None:
-        refuse_everywhere(lead and latest_ckpt(out) is not None, f"{out} already holds checkpoints: use --resume", on,
-                          device, FileExistsError)
+        raise_everywhere(lead and latest_ckpt(out) is not None, f"{out} already holds checkpoints: use --resume", on,
+                         device, FileExistsError)
     if again is not None:                           # stopped before its first checkpoint in OUT
         src, resume = again[0], not again[1]
     guard = GUARD.Guard(cfg["guard"], cfg["grad_clip"]) if cfg.get("guard") else None
@@ -864,9 +843,9 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
               "batch_plan": bplan.as_dict(),
               "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"}
     with rank_local("checking the corpus and the target snapshot, loading the model and the data", on, device):
-        corpus_man = PROV.corpus_manifest(cfg)              # refused unless corpus600k wrote it
+        corpus_man = PROV.corpus_manifest(cfg)
         if corpus_man is not None and corpus_man.get("smoke_only") and not cfg["smoke"]:
-            raise ValueError(f"{PROV.manifest_path(cfg)} is a SMOKE-ONLY corpus: only a smoke config may train on it")
+            raise ValueError(f"{PROV.manifest_path(cfg)} is a corpus for short tests: only a smoke config can train on it")
         PROV.verify_corpus(cfg, ids=False)                  # changed since make_configs checked every file?
         corpus_sha = PROV.corpus_sha256(cfg)
         tok_rec = PROV.tokenizer_check(cfg)
@@ -875,7 +854,7 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                              f"manifest of train_data {corpus_sha[:12]}: a stale config or another corpus (re-run "
                              f"configs)")
         target_rec = TP.check(cfg) if target is None else {"mode": "in-memory target (tests)"}
-        model = build_model(cfg, device, target, r_lc_state=r_lc_state_of(Path(src)) if src is not None else None)
+        model = build_model(cfg, device, target, refine_head_state=refine_head_state_of(Path(src)) if src is not None else None)
         masters = Masters(model.trainable())
         opt = torch.optim.AdamW(optimizer_groups(masters, cfg), lr=cfg["lr"], betas=tuple(cfg["betas"]),
                                 eps=cfg["adam_eps"], weight_decay=cfg["weight_decay"])
@@ -890,18 +869,18 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         PROV.check_epoch(corpus_man, len(order) // S, cfg)
         heldout = TrainShards(cfg["heldout_data"], ns=block)
         eval_rows = fixed_eval_rows(heldout, cfg)
-    if on:   # every rank starts from rank 0's tensors and R_LC codes (in place: the optimizer holds the same tensors)
+    if on:   # every rank starts from rank 0's tensors and refinement head codes (in place: the optimizer holds the same tensors)
         for m in masters.tensors:
             dist.broadcast(m.data, 0)
         masters.write_back()
-        if model.r_lc is not None:
-            dist.broadcast(model.r_lc.codes, 0)
+        if model.refine_head is not None:
+            dist.broadcast(model.refine_head.codes, 0)
     data_rng = np.random.default_rng(cfg["seed"])
-    drv_state, drv_state_hc = DRV.initial_norm_state(), DRV.initial_norm_state()
-    start, hc_saved, saved_layout, guard_seen = 0, None, None, None
+    norm_state, aux_norm_state = LOSS.initial_norm_state(), LOSS.initial_norm_state()
+    start, saved_layout, guard_seen = 0, None, None
     with rank_local("loading the checkpoint" if src is not None else "writing the run manifest", on, device):
         if src is not None:
-            start, drv_state, hc_saved, saved_layout, guard_seen = load_trainer_state(
+            start, norm_state, aux_norm_state, saved_layout, guard_seen = load_trainer_state(
                 Path(src), cfg, masters, opt, data_rng, device, continuing=not resume, corpus_sha256=corpus_sha)
             if guard is not None:
                 guard_rec = GUARD.record(out, src, start, kept, (guard_seen or {}).get("record"), beside,
@@ -935,8 +914,6 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         if back.get("to_step") == start and "best" in back:      # stopped right after a rollback to this checkpoint
             guard.restore({"best": back["best"], "loss": [], "gnorm": []})
     if src is not None:
-        if hc_saved is not None:
-            drv_state_hc = hc_saved
         segments = [dict(s) for s in (saved_layout or {}).get("segments", [])]
         if not (same_on_all_ranks(rng_text(data_rng), on, device) and replicas_agree(masters, on)):
             raise RuntimeError(f"{src}: the ranks loaded different states (data RNG or masters)")
@@ -952,11 +929,11 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
     if src is not None and not cfg["save_checkpoints"]:
         raise ValueError("this config saves no checkpoints: it cannot resume or continue")
     init_masters = None
-    if cfg["evidence_final"] and start != 0:     # every rank refuses (not rank 0 alone)
+    if cfg["evidence_final"] and start != 0:
         raise ValueError("evidence_final needs a run from step 0")
     if cfg["evidence_final"] and lead:          # the update is taken against the weights at step 0 (host copy)
         init_masters = [m.detach().to("cpu", copy=True) for m in masters.tensors]
-    sc = ES.StepConfig.from_cfg(cfg)
+    sc = STEP.StepConfig.from_cfg(cfg)
     FAST.use(cfg.get("speed_opts", ()))
     gdn_backend = context_backend(cfg, device)
     if device.type == "cuda":   # fp32 matmuls of the branch attention / GDN capture on TF32 tensor cores (opt-in)
@@ -964,7 +941,7 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
     last = cfg["steps"] if stop_after is None else min(cfg["steps"], stop_after)
     record: dict = {}
     t_start = time.time()
-    nsum = DRV.N_SUMS
+    nsum = LOSS.N_SUMS
     _PHASE["loop"] = True
 
     def eval_due(at: int) -> bool:
@@ -972,8 +949,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
 
     def eval_and_log(at: int) -> None:
         with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):       # eval leaves RNG as is
-            log.write({**evaluate(model, cfg, heldout, eval_rows, rank, world, on, DRV.norm_used(drv_state),
-                                  DRV.norm_used(drv_state_hc)), "step": at})
+            log.write({**evaluate(model, cfg, heldout, eval_rows, rank, world, on, LOSS.norm_used(norm_state),
+                                  LOSS.norm_used(aux_norm_state)), "step": at})
 
     if resume and start and eval_due(start) and Path(src).resolve().parent == out.resolve():
         # stopped between the checkpoint and its evaluation: after the last step nothing else would run it
@@ -988,15 +965,15 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
             torch.cuda.reset_peak_memory_stats(device)
         seeds = data_rng.integers(0, 2 ** 63 - 1, size=S, dtype=np.int64)   # the same on every rank
         masters.zero_grad()
-        rho, rho_hc = DRV.norm_used(drv_state), DRV.norm_used(drv_state_hc)
-        stats, hc_stats = DRV.BlockStats.zeros(block, device), DRV.BlockStats.zeros(block, device)
-        sums, hc_sums = DRV.zero_sums(device), DRV.zero_sums(device)
-        lc, tokens = np.zeros(ES.N_LC), 0
+        rho, aux_rho = LOSS.norm_used(norm_state), LOSS.norm_used(aux_norm_state)
+        stats, aux_stats = LOSS.BlockStats.zeros(block, device), LOSS.BlockStats.zeros(block, device)
+        sums, aux_sums = LOSS.zero_sums(device), LOSS.zero_sums(device)
+        rounds, tokens = np.zeros(STEP.N_ROUND), 0
         rows = step_rows(order, step, S)
         mine = sequence_indices(shards, order, step, cfg, rank, world)
-        refuse_everywhere(len(mine) != bplan.per_rank,
-                          f"rank {rank}: {len(mine)} sequences at step {step}, the batch plan says {bplan.per_rank}",
-                          on, device)
+        raise_everywhere(len(mine) != bplan.per_rank,
+                         f"rank {rank}: {len(mine)} sequences at step {step}, the batch plan says {bplan.per_rank}",
+                         on, device)
         # [count, row] per sequence index k, summed over the ranks below; ran[2, 0] counts the ranks whose sequences
         # failed (an OOM, a bad shard read): carried by the same all-reduce, so every rank stops at this step
         ran = np.zeros((3, S))
@@ -1007,14 +984,13 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                 ran[1, kk] = float(rows[kk])
                 ids, P = shards.get(rows[kk])
                 ids = ids[: cfg["max_len"]]
-                o = ES.sequence(model, ids, P, np.random.default_rng(int(seeds[kk])), sc, rho, rho_hc,
+                o = STEP.sequence(model, ids, P, np.random.default_rng(int(seeds[kk])), sc, rho, aux_rho,
                                 after_backward=masters.accumulate, gdn_backend=gdn_backend)
                 stats = stats + o.stats
-                DRV.accumulate(sums, o.sums)
-                if o.hc_stats is not None:
-                    hc_stats = hc_stats + o.hc_stats
-                    DRV.accumulate(hc_sums, o.hc_sums)
-                lc += o.lc
+                LOSS.accumulate(sums, o.sums)
+                aux_stats = aux_stats + o.aux_stats
+                LOSS.accumulate(aux_sums, o.aux_sums)
+                rounds += o.rounds
                 tokens += len(ids)
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -1027,34 +1003,35 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                 raise err
             raise RuntimeError(f"step {step}: {int(ran[2, 0])} other rank(s) failed in their sequences (the error is in "
                                f"their log): this rank stops too")
-        refuse_everywhere(not (np.array_equal(ran[0], np.ones(S))
-                               and np.array_equal(ran[1], np.asarray(rows, dtype=np.float64))),
-                          f"step {step}: the ranks did not run each of the {S} rows exactly once (counts "
-                          f"{ran[0].tolist()})", on, device)
+        raise_everywhere(not (np.array_equal(ran[0], np.ones(S))
+                              and np.array_equal(ran[1], np.asarray(rows, dtype=np.float64))),
+                         f"step {step}: the ranks did not run each of the {S} rows exactly once (counts "
+                         f"{ran[0].tolist()})", on, device)
         busy = torch.tensor([time.time() - t0], dtype=torch.float64, device=device)
         busy_max = float(all_reduce(busy.clone(), on, dist.ReduceOp.MAX if on else None))
         busy_min = float(all_reduce(busy.clone(), on, dist.ReduceOp.MIN if on else None))
         nb = stats.vector().numel()
-        vec = all_reduce(torch.cat([stats.vector(), hc_stats.vector(), sums[:nsum], hc_sums[:nsum],
-                                    torch.as_tensor(np.r_[lc, tokens], dtype=torch.float64, device=device)]), on)
-        maxes = all_reduce(torch.cat([sums[nsum:], hc_sums[nsum:]]), on, dist.ReduceOp.MAX if on else None)
-        stats = DRV.BlockStats.from_vector(vec[:nb])
-        hc_stats = DRV.BlockStats.from_vector(vec[nb:2 * nb])
-        sums = torch.cat([vec[2 * nb:2 * nb + nsum], maxes[:DRV.N_MAX]])
-        hc_sums = torch.cat([vec[2 * nb + nsum:2 * nb + 2 * nsum], maxes[DRV.N_MAX:]])
-        lc_tot, tokens = vec[2 * nb + 2 * nsum:-1].cpu().numpy(), int(vec[-1])
+        vec = all_reduce(torch.cat([stats.vector(), aux_stats.vector(), sums[:nsum], aux_sums[:nsum],
+                                    torch.as_tensor(np.r_[rounds, tokens], dtype=torch.float64, device=device)]), on)
+        maxes = all_reduce(torch.cat([sums[nsum:], aux_sums[nsum:]]), on, dist.ReduceOp.MAX if on else None)
+        stats = LOSS.BlockStats.from_vector(vec[:nb])
+        aux_stats = LOSS.BlockStats.from_vector(vec[nb:2 * nb])
+        sums = torch.cat([vec[2 * nb:2 * nb + nsum], maxes[:LOSS.N_MAX]])
+        aux_sums = torch.cat([vec[2 * nb + nsum:2 * nb + 2 * nsum], maxes[LOSS.N_MAX:]])
+        round_totals, tokens = vec[2 * nb + 2 * nsum:-1].cpu().numpy(), int(vec[-1])
         grad = all_reduce(masters.flat_grad(), on)
         n_valid = float(stats.n_valid)
         masters.set_flat_grad(grad / max(n_valid, 1.0))
-        if step in cfg["dump_grad_steps"] and lead:      # same weights and batch across A/B variants at step 1
+        if step in cfg["dump_grad_steps"] and lead:      # to compare two versions of the code
             gd = GRAD_DUMP_DTYPES[cfg["dump_grad_dtype"]]
             torch.save({"step": step, "names": masters.names, "dtype": cfg["dump_grad_dtype"],
                         "flat_grad": masters.flat_grad().detach().float().to(gd).cpu()}, out / f"grad-{step:08d}.pt")
         grad_norm = float(torch.nn.utils.clip_grad_norm_(masters.tensors, cfg["grad_clip"]))
-        alarm = guard.see(float(DRV.summarize(stats)["loss"]), grad_norm) if guard is not None else None
+        alarm = guard.see(float(LOSS.summarize(stats)["loss"]), grad_norm) if guard is not None else None
         if alarm is not None:                       # before the optimizer step: this batch changes nothing
-            start, drv_state, drv_state_hc = roll_back(
-                alarm, step, out, cfg, masters, opt, data_rng, device, on, lead, log, guard, guard_rec, drv_state_hc, corpus_sha)
+            start, norm_state, aux_norm_state = roll_back(
+                alarm, step, out, cfg, masters, opt, data_rng, device, on, lead, log, guard, guard_rec,
+                corpus_sha)
             now = dict(segments[-1], from_step=start + 1, to_step=start)
             segments[:] = [dict(s, to_step=min(s["to_step"], start)) for s in segments if s["from_step"] <= start] + [now]
             step, t_start = start, time.time()
@@ -1062,21 +1039,20 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         lr = set_lr(opt, cfg, step, guard_rec["lr_scale"])
         opt.step()
         masters.write_back()
-        drv_state = DRV.norm_update(drv_state, sums, n_valid)
-        if cfg["hc_forks"]:
-            drv_state_hc = DRV.norm_update(drv_state_hc, hc_sums, float(hc_stats.n_valid))
+        norm_state = LOSS.norm_update(norm_state, sums, n_valid)
+        aux_norm_state = LOSS.norm_update(aux_norm_state, aux_sums, float(aux_stats.n_valid))
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         dt = time.time() - t0
         record = {"event": "train", "step": step, "lr": lr, "grad_norm": grad_norm,
-                  "clipped": grad_norm > cfg["grad_clip"], **DRV.summarize(stats), "n_seq": S, "tokens": tokens,
+                  "clipped": grad_norm > cfg["grad_clip"], **LOSS.summarize(stats), "n_seq": S, "tokens": tokens,
                   "world_size": world, "rows": rows, "time_s": dt, "busy_max_s": busy_max, "busy_min_s": busy_min,
                   "elapsed_s": time.time() - t_start,
-                  "drv": DRV.step_record(sums, rho, n_valid, block, drv_state),
-                  "late_commit": lc_record(lc_tot, block)}
-        if cfg["hc_forks"]:
-            record["hc"] = {**DRV.summarize(hc_stats),
-                            "drv": DRV.step_record(hc_sums, rho_hc, float(hc_stats.n_valid), block, drv_state_hc)}
+                  "distill": LOSS.step_record(sums, rho, n_valid, block, norm_state),
+                  "rounds": round_record(round_totals, block),
+                  "aux": {**LOSS.summarize(aux_stats),
+                          "distill": LOSS.step_record(aux_sums, aux_rho, float(aux_stats.n_valid), block,
+                                                      aux_norm_state)}}
         if device.type == "cuda":
             mine = torch.cuda.max_memory_allocated(device) / 2 ** 30
             peak = all_reduce(torch.tensor([mine], device=device), on, dist.ReduceOp.MAX if on else None)
@@ -1098,8 +1074,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
             err = None
             if lead:
                 try:
-                    save_checkpoint(out, step, model, masters, opt, data_rng, cfg, device, drv_state,
-                                    drv_state_hc if cfg["hc_forks"] else None, corpus_sha, run_rec, layout,
+                    save_checkpoint(out, step, model, masters, opt, data_rng, cfg, device, norm_state,
+                                    aux_norm_state, corpus_sha, run_rec, layout,
                                     guard.state(guard_rec) if guard is not None else None, not scheduled)
                     gone = prune_checkpoints(out, cfg)
                     if gone:
@@ -1120,8 +1096,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                 if lead:
                     try:
                         if not saved and cfg["save_checkpoints"]:
-                            save_checkpoint(out, step, model, masters, opt, data_rng, cfg, device, drv_state,
-                                            drv_state_hc if cfg["hc_forks"] else None, corpus_sha, run_rec, layout,
+                            save_checkpoint(out, step, model, masters, opt, data_rng, cfg, device, norm_state,
+                                            aux_norm_state, corpus_sha, run_rec, layout,
                                             guard.state(guard_rec) if guard is not None else None, True)
                         try:                 # removed after it was read: still a stop request
                             Path(stop_file).rename(Path(f"{stop_file}.done-{step:08d}"))
@@ -1135,8 +1111,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                     except Exception as e:         # noqa: BLE001 - every rank ends with it
                         err = e
                 agree_ok(err, f"the safe stop at step {step}", on, device)   # also the barrier after the stop
-                return {"train": record, "model": model, "masters": masters, "drv_norm": drv_state,
-                        "drv_norm_hc": drv_state_hc, "stopped": step}
+                return {"train": record, "model": model, "masters": masters, "norm_state": norm_state,
+                        "aux_norm_state": aux_norm_state, "stopped": step}
     if init_masters is not None and last == cfg["steps"]:
         torch.save({"step": last, "names": masters.names, "dtype": "bfloat16", "of": "masters(step) - masters(0)",
                     "delta": {n: (m.detach().cpu() - m0).to(torch.bfloat16)
@@ -1144,13 +1120,13 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                    out / f"evidence-{last:08d}.pt")
         del init_masters
     if cfg["peak_probe_len"] and last == cfg["steps"]:
-        log.write(peak_probe(model, masters, shards, cfg, sc, drv_state, drv_state_hc, device, gdn_backend, on))
-    return {"train": record, "model": model, "masters": masters, "drv_norm": drv_state, "drv_norm_hc": drv_state_hc,
+        log.write(peak_probe(model, masters, shards, cfg, sc, norm_state, aux_norm_state, device, gdn_backend, on))
+    return {"train": record, "model": model, "masters": masters, "norm_state": norm_state, "aux_norm_state": aux_norm_state,
             "stopped": None}
 
 
 def roll_back(alarm: str, step: int, out: Path, cfg: dict, masters: Masters, opt, data_rng, device,
-              on: bool, lead: bool, log, guard, rec: dict, drv_state_hc, corpus_sha) -> tuple:
+              on: bool, lead: bool, log, guard, rec: dict, corpus_sha) -> tuple:
     """The guard's alarm at ``step``: every rank reloads the same clean checkpoint and lowers the lr (jumpspec.train.guard).
     Returns (step, normalisers)."""
     rule = guard.rule
@@ -1166,8 +1142,8 @@ def roll_back(alarm: str, step: int, out: Path, cfg: dict, masters: Masters, opt
     if ck is None:
         raise RuntimeError(f"step {step}: DIVERGED ({alarm}) before the first checkpoint: start again with a lower lr")
     masters.zero_grad()
-    at, drv, hc, *_ = load_trainer_state(ck, cfg, masters, opt, data_rng, device, continuing=not own,
-                                        corpus_sha256=corpus_sha)
+    at, norm_state, aux_norm_state, *_ = load_trainer_state(ck, cfg, masters, opt, data_rng, device,
+                                                            continuing=not own, corpus_sha256=corpus_sha)
     if not (same_on_all_ranks(rng_text(data_rng), on, device) and replicas_agree(masters, on)):
         raise RuntimeError(f"{ck}: the ranks loaded different states (data RNG or masters)")
     rec["lr_scale"] *= rule["lr_factor"]
@@ -1187,16 +1163,16 @@ def roll_back(alarm: str, step: int, out: Path, cfg: dict, masters: Masters, opt
                "set_aside": moved})
     if lead:
         print(f"GUARD: back to step {at} ({ck.name}); every lr from here x {rec['lr_scale']:.3g}", flush=True)
-    return at, drv, hc if hc is not None else drv_state_hc
+    return at, norm_state, aux_norm_state
 
 
 def check_replicas(masters: Masters, data_rng, on: bool, device, step: int) -> None:
     """Before rank 0 writes a checkpoint for everyone: masters and data RNG are the same on every rank."""
     if not (replicas_agree(masters, on) and same_on_all_ranks(rng_text(data_rng), on, device)):
-        raise RuntimeError(f"step {step}: the ranks' masters or data RNG differ: refusing to write a checkpoint")
+        raise RuntimeError(f"step {step}: the ranks' masters or data RNG differ, so no checkpoint is written")
 
 
-def peak_probe(model, masters, shards, cfg, sc, drv_state, drv_state_hc, device, gdn_backend, on) -> dict:
+def peak_probe(model, masters, shards, cfg, sc, norm_state, aux_norm_state, device, gdn_backend, on) -> dict:
     """Worst-case memory: one forward / backward of the longest train row tiled to ``peak_probe_len`` tokens (its
     prompt kept), after the run (nothing trained: the gradient is dropped, no optimizer step, no RNG of the run)."""
     i = int(np.argmax(np.minimum(shards.length, cfg["max_len"])))
@@ -1209,8 +1185,8 @@ def peak_probe(model, masters, shards, cfg, sc, drv_state, drv_state_hc, device,
     t0 = time.time()
     oom = False
     try:
-        ES.sequence(model, row, P, np.random.default_rng(0), sc, DRV.norm_used(drv_state),
-                    DRV.norm_used(drv_state_hc), after_backward=masters.accumulate, gdn_backend=gdn_backend)
+        STEP.sequence(model, row, P, np.random.default_rng(0), sc, LOSS.norm_used(norm_state),
+                    LOSS.norm_used(aux_norm_state), after_backward=masters.accumulate, gdn_backend=gdn_backend)
     except torch.cuda.OutOfMemoryError:    # an optional probe: record it, the run stays complete
         oom = True
         for p in model.parameters():
@@ -1235,7 +1211,7 @@ LOG_QUIET_S = 600          # longer than one step or the compilation at the star
 
 
 def lock_run(out: Path):
-    """Refuses a second trainer on the same output directory. The lock ends with the process. Where the lock may not
+    """Allows one trainer per output directory. The lock ends with the process. Where the lock may not
     hold (another node, a file system without locks), a log written in the last LOG_QUIET_S seconds counts as one."""
     out.mkdir(parents=True, exist_ok=True)
     handle, locked = open(out / ".lock", "a+"), True
@@ -1279,9 +1255,9 @@ def main(argv=None) -> int:
               stop_after=a.stop_after, stop_file=Path(a.stop_file) if a.stop_file else None,
               resume_from=Path(a.resume_from) if a.resume_from else None)
     except Exception as e:
-        if _PHASE["loop"] or not is_refusal(e):
+        if _PHASE["loop"] or not is_input_error(e):
             raise
-        print(f"REFUSED: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        print(f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
         return 2
     if dist.is_initialized():
         dist.destroy_process_group()

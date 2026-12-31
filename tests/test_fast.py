@@ -9,8 +9,8 @@ import torch
 from jumpspec.model.config import HybridConfig
 from jumpspec.model.jumpspec import JumpSpec
 from jumpspec.model.hybrid import HybridLM
-from jumpspec.train import drv_loss as DRV
-from jumpspec.train import jumpspec_step as ES
+from jumpspec.train import distill_loss as LOSS
+from jumpspec.train import jumpspec_step as STEP
 from jumpspec.train import fast as FAST
 from jumpspec.train import trainer as T
 from jumpspec.train.trainer import DEFAULTS, Masters
@@ -21,7 +21,7 @@ CASES = [(o,) for o in FAST.OPTS] + [FAST.OPTS]
 def setup(mode: str, seed: int = 0, dtype=torch.float64):
     torch.manual_seed(seed)
     model = JumpSpec(HybridLM.random(HybridConfig.tiny("ggga" * 2, vocab=96), seed=1, dtype=dtype), k=4, rank=4,
-                   alpha=8.0, bonus_rank=4, gdn_mode=mode, r_lc=dict(rank=8, message=8, topk=16))
+                   alpha=8.0, bonus_rank=4, gdn_mode=mode, refine_head=dict(rank=8, message=8, topk=16))
     g = torch.Generator().manual_seed(5)
     with torch.no_grad():
         for p in model.trainable().values():
@@ -34,17 +34,17 @@ def setup(mode: str, seed: int = 0, dtype=torch.float64):
 def run(model, masters, ids, opts, chunk=16, accept=None):
     """``accept``: planted acceptance (the tiny model accepts almost nothing, so no two ends would coincide)."""
     FAST.use(opts, compile=False)
-    old = ES.accepted
+    old = STEP.accepted
     if accept is not None:
-        ES.accepted = lambda d, x, starts: accept(np.asarray(starts))
+        STEP.accepted = lambda d, x, starts: accept(np.asarray(starts))
     try:
         masters.zero_grad()
-        rho = DRV.norm_used(DRV.initial_norm_state())
-        sc = ES.StepConfig.from_cfg({**DEFAULTS, "anchors": 90, "mask_chunk": chunk, "speed_opts": list(opts)})
-        out = ES.sequence(model, ids, 70, np.random.default_rng(11), sc, rho, rho, after_backward=masters.accumulate)
+        rho = LOSS.norm_used(LOSS.initial_norm_state())
+        sc = STEP.StepConfig.from_cfg({**DEFAULTS, "anchors": 90, "mask_chunk": chunk, "speed_opts": list(opts)})
+        out = STEP.sequence(model, ids, 70, np.random.default_rng(11), sc, rho, rho, after_backward=masters.accumulate)
         return out, masters.flat_grad().detach().double().clone()
     finally:
-        ES.accepted = old
+        STEP.accepted = old
         FAST.use(())
 
 
@@ -58,8 +58,8 @@ class TestFast(unittest.TestCase):
         (x, g), (y, h) = a, b
         for k in ("u", "a", "e", "drafts", "labels"):
             np.testing.assert_array_equal(x.plan[k], y.plan[k])
-        for s, t in ((x.stats.vector(), y.stats.vector()), (x.hc_stats.vector(), y.hc_stats.vector()), (x.sums, y.sums),
-                     (x.hc_sums, y.hc_sums)):
+        for s, t in ((x.stats.vector(), y.stats.vector()), (x.aux_stats.vector(), y.aux_stats.vector()), (x.sums, y.sums),
+                     (x.aux_sums, y.aux_sums)):
             np.testing.assert_allclose(s.numpy(), t.numpy(), rtol=1e-6, atol=1e-7)
         self.assertLess(float((g - h).norm() / h.norm()), tol)
 
@@ -142,12 +142,12 @@ class TestFast(unittest.TestCase):
     def test_a_wrong_count_is_seen(self):
         model, masters, ids = setup("scan")
         base = run(model, masters, ids, (), accept=to_next_stop)
-        keep = DRV.chunk_loss
-        DRV.chunk_loss = lambda *a, count=None, **k: keep(*a, count=None if count is None else count * 0 + 1, **k)
+        keep = LOSS.chunk_loss
+        LOSS.chunk_loss = lambda *a, count=None, **k: keep(*a, count=None if count is None else count * 0 + 1, **k)
         try:
-            _, g = run(model, masters, ids, ("hc_unique",), accept=to_next_stop)
+            _, g = run(model, masters, ids, ("aux_unique",), accept=to_next_stop)
         finally:
-            DRV.chunk_loss = keep
+            LOSS.chunk_loss = keep
         self.assertGreater(float((g - base[1]).norm() / base[1].norm()), 1e-2)
 
     def test_every_option_is_used(self):

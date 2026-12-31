@@ -1,30 +1,22 @@
-"""R_LC: the top-K refinement head on the committed block's last-layer output (a refine-only transfer module).
+"""The refinement head: it rescores the top candidates of each drafted slot given the token before it.
 
-Adapted from DSpine's refinement head in SpecForge (``specforge/modeling/draft/dspine.py``:
-``initialize_transfer_space``, ``AdjacentInjection``, ``refine``, ``transition_scores``, ``select_cached``).
+Adapted from DSpine's refinement head in SpecForge (``specforge/modeling/draft/dspine.py``).
 Copyright (c) 2025 sgl-project, MIT License, see ``THIRD_PARTY_NOTICES.md``.
-Only what JumpSpec's final recipe uses is here: no forward injection sites, no teacher-forced replacement, no bonus
-broadcast, readout init ``"pca"`` only.
 
-Arithmetic (``H`` hidden, ``R`` rank, ``M`` message, ``L`` the refinement layer = the target's last layer):
+For the final-layer state h of a slot, with hidden size H and head rank R:
 
-    f       = sqrt(R) * normalize(readout_L h)                    (normalized in float32, cast to h's dtype)
-    p       = sqrt(R) * code[sender]                              (sender: ids[e + 1 + m]; slot 0 = the bonus)
+    f       = sqrt(R) * normalize(readout h)
+    p       = sqrt(R) * code[previous token]
     gate    = sigmoid(G_r f + G_p p + b)
-    refined = final_norm(h + rms(h) * W_L(gate * (A p)))          (rms in float32: ||h|| / sqrt(H))
-    score_j = <refined, head row of cand_j>                       (the product in the model dtype, then float32)
+    refined = final_norm(h + rms(h) * W(gate * (A p)))
+    score_j = <refined, LM head row of candidate j>
 
-Transfer codes. :func:`build_transfer_basis`: n_v = w_v / ||w_v|| over the LM head rows, mu = mean n_v,
-S = sum n_v n_v^T - V mu mu^T (float64, row chunks on the head's device), eigendecomposition on the CPU; the ``rank``
-largest eigenpairs in descending order, each eigenvector flipped so its largest-|entry| component is positive.
-:func:`transfer_codes`: code_v = normalize(((n_v - mu) U) / sqrt(lambda)). A checkpoint keeps the basis (float64)
-and ``CHECK_ROWS`` check rows; loading recomputes the codes from the target head with the stored basis and refuses
-a head whose check rows differ by more than ``CHECK_TOL``.
+The token codes are fixed: the normalized rows of the target's LM head, whitened over their first R principal directions
+(:func:`build_transfer_basis`, :func:`transfer_codes`). A checkpoint keeps this basis and the codes of ``CHECK_ROWS``
+tokens. On loading, the codes are computed again and must agree with them within ``CHECK_TOL``.
 
-Init: readouts U^T, writes 0, predecessor gate 0, bias 0;
-message and receiver gate U(-1/sqrt(R), 1/sqrt(R)) from a CPU float64 ``torch.Generator`` seeded by
-``init_seed(r_lc_seed(run seed))``, then cast. No tensor is drawn from the global RNG, so attaching the head does
-not move the LoRA / slot-embedding init stream. At init the write is zero, so ``refine(h, .) == final_norm(h)``.
+The readout starts as the principal directions and W starts at zero, so an untrained head changes nothing. Its random
+numbers come from their own generator, not from the global one.
 """
 
 from __future__ import annotations
@@ -39,11 +31,12 @@ import torch.nn.functional as F
 from torch import nn
 
 TRANSFER_TAG = 0x7F5        # SeedSequence entropy [tag, seed]: the module's init stream (message, receiver gate)
-R_LC_TAG = 0x2C1C           # SeedSequence entropy [tag, run seed]: R_LC's seed
+HEAD_TAG = 0x2C1C           # SeedSequence entropy [tag, run seed]: the refinement head's seed
 CHECK_ROWS = 1024           # head rows whose codes a checkpoint keeps for the reload check
 CHECK_TOL = 1e-5            # max |recomputed - saved| on the check rows (float32 saved codes)
-EIG_RTOL = 1e-12            # a kept eigenvalue <= EIG_RTOL x the largest is float64 noise: refused
+EIG_RTOL = 1e-12            # a kept eigenvalue <= EIG_RTOL x the largest is float64 noise
 READOUT_INITS: tuple[str, ...] = ("pca",)
+META_KEYS = ("refine_head_topk", "refine_head_rank", "refine_head_message", "refine_head_readout_init")
 
 
 # --------------------------------------------------------------------------------------------------
@@ -74,8 +67,8 @@ class TransferBasis:
 
 
 def build_transfer_basis(head_weight: torch.Tensor, rank: int, chunk: int = 8192) -> TransferBasis:
-    """The whitening basis of the normalized head rows, in float64 (module docstring). Refused: a kept eigenvalue
-    that is not finite or not above ``EIG_RTOL`` x the largest."""
+    """The whitening basis of the normalized head rows, in float64 (module docstring). Every
+    eigenvalue that is kept must be above ``EIG_RTOL`` x the largest."""
     w = head_weight.detach()
     V, H = w.shape
     if isinstance(rank, bool) or not isinstance(rank, int) or not 1 <= rank <= min(H, V - 1):
@@ -127,13 +120,13 @@ def check_ids(vocab: int, n: int = CHECK_ROWS) -> np.ndarray:
     return np.sort(np.random.default_rng(0).choice(vocab, size=min(n, vocab), replace=False)).astype(np.int64)
 
 
-def r_lc_seed(run_seed: int) -> int:
-    """R_LC's seed for a run seed."""
-    return int(np.random.default_rng([R_LC_TAG, int(run_seed)]).integers(0, 2 ** 62))
+def refine_head_seed(run_seed: int) -> int:
+    """The seed of the refinement head for a run seed."""
+    return int(np.random.default_rng([HEAD_TAG, int(run_seed)]).integers(0, 2 ** 62))
 
 
 def init_seed(seed: int, tag: int = TRANSFER_TAG) -> int:
-    """The torch.Generator seed of the module's random init (message, receiver gate) for ``seed`` (= r_lc_seed)."""
+    """The generator seed of the random initial values (message, receiver gate)."""
     return int(np.random.default_rng([tag, int(seed)]).integers(0, 2 ** 63 - 1))
 
 
@@ -172,7 +165,7 @@ class TransferModule(nn.Module):
     @torch.no_grad()
     def initialize(self, basis: TransferBasis, seed: int, readout_init: str = "pca") -> None:
         """Readouts U^T, writes 0, predecessor gate and bias 0; message and receiver gate U(-1/sqrt(R), 1/sqrt(R))
-        from a CPU float64 generator seeded by ``init_seed(seed)`` (``seed`` = r_lc_seed), then cast."""
+        from a CPU float64 generator seeded by ``init_seed(seed)`` (``seed`` = refine_head_seed), then cast."""
         if readout_init not in READOUT_INITS:
             raise ValueError(f"readout init {readout_init!r} is not one of {READOUT_INITS}")
         u = basis.directions.T
@@ -220,25 +213,25 @@ class TransferModule(nn.Module):
                 "check_codes": codes.detach().cpu().to(torch.float32)}
 
     def meta(self) -> dict:
-        return {"r_lc_topk": self.refine_topk, "r_lc_rank": self.rank, "r_lc_message": self.message_size,
-                "r_lc_readout_init": self.readout_init}
+        return {"refine_head_topk": self.refine_topk, "refine_head_rank": self.rank,
+                "refine_head_message": self.message_size, "refine_head_readout_init": self.readout_init}
 
     @torch.no_grad()
     def load_params(self, params: dict) -> None:
         """Load saved tensors (cast to this module's dtype); keys and shapes must match exactly."""
         own = self.state_dict()
         if sorted(params) != sorted(own):
-            raise KeyError(f"R_LC keys {sorted(params)} do not match the module's {sorted(own)}")
+            raise KeyError(f"refinement head keys {sorted(params)} do not match the module's {sorted(own)}")
         for k, p in own.items():
             if tuple(params[k].shape) != tuple(p.shape):
-                raise ValueError(f"R_LC {k}: saved {tuple(params[k].shape)}, model {tuple(p.shape)}")
+                raise ValueError(f"refinement head {k}: saved {tuple(params[k].shape)}, model {tuple(p.shape)}")
             p.copy_(params[k].to(device=p.device, dtype=p.dtype))
 
 
 def attach(head_weight: torch.Tensor, run_seed: int, *, refine_layer: int, rank: int = 1024, message: int = 512,
            topk: int = 16, readout_init: str = "pca", basis: TransferBasis | dict | None = None,
            check: tuple | None = None, dtype=None) -> TransferModule:
-    """A fresh R_LC head from the target's LM head ``head_weight`` ``[V, H]``. ``refine_layer`` = the target's last layer index.
+    """A refinement head for the target's LM head ``head_weight`` ``[V, H]``. ``refine_layer`` = the target's last layer.
 
     Fresh (``basis`` None): the basis from the head, the check rows' codes recorded. Reload (``basis`` and
     ``check`` = (ids, float32 codes) from :meth:`TransferModule.checkpoint_state`): the codes are recomputed from the
@@ -275,7 +268,7 @@ def attach(head_weight: torch.Tensor, run_seed: int, *, refine_layer: int, rank:
                              f"{err:.3e} (> {CHECK_TOL}): another target head, or the head in another dtype")
         check = (ids, saved.to(torch.float32))
     module.basis, module.readout_init, module.check = basis, readout_init, check
-    module.initialize(basis, r_lc_seed(run_seed), readout_init)
+    module.initialize(basis, refine_head_seed(run_seed), readout_init)
     for p in module.parameters():
         p.requires_grad_(True)
     return module
@@ -283,10 +276,10 @@ def attach(head_weight: torch.Tensor, run_seed: int, *, refine_layer: int, rank:
 
 def attach_from_checkpoint(head_weight: torch.Tensor, run_seed: int, state: dict, meta: dict, *, refine_layer: int,
                            dtype=None) -> TransferModule:
-    """Rebuild a saved head: ``state`` = :meth:`TransferModule.checkpoint_state`, ``meta`` = :meth:`TransferModule.meta`."""
-    module = attach(head_weight, run_seed, refine_layer=refine_layer, rank=int(meta["r_lc_rank"]),
-                    message=int(meta["r_lc_message"]), topk=int(meta["r_lc_topk"]),
-                    readout_init=meta["r_lc_readout_init"], basis=state["basis"],
+    """Rebuild a saved head from :meth:`TransferModule.checkpoint_state` and :meth:`TransferModule.meta`."""
+    module = attach(head_weight, run_seed, refine_layer=refine_layer, rank=int(meta["refine_head_rank"]),
+                    message=int(meta["refine_head_message"]), topk=int(meta["refine_head_topk"]),
+                    readout_init=meta["refine_head_readout_init"], basis=state["basis"],
                     check=(state["check_ids"], state["check_codes"]), dtype=dtype)
     module.load_params(state["params"])
     return module

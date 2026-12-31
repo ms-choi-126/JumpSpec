@@ -1,38 +1,28 @@
-"""Gated DeltaNet (GDN) arithmetic: the step recurrence (reference), its closed block form, and state capture.
+"""The arithmetic of Gated DeltaNet (GDN): the recurrence row by row, its closed form over a block, and the state
+after any row.
 
-Per value head, with state ``S`` ``[Dk, Dv]`` (the "math layout"; the Triton kernels store ``[Dv, Dk]``):
+Per value head, with state ``S`` ``[Dk, Dv]`` (the Triton kernels store ``[Dv, Dk]``):
 
-    S <- alpha S                 alpha = exp(g),  g = -exp(A_log) softplus(a + dt_bias)   (log-decay, <= 0)
+    S <- alpha S                 alpha = exp(g),  g = -exp(A_log) softplus(a + dt_bias)
     u <- beta (v - S^T k)        beta = sigmoid(b)
     S <- S + k u^T
     o <- S^T q                   read after the update
 
-with q, k l2-normalized (``x / sqrt(sum x^2 + 1e-6)``), q scaled by ``Dk ** -0.5``, and value head h reading
-key head ``h // (HV / Hk)``. Everything is computed in ``compute_dtype`` (float32 for bf16 / float32 models,
-float64 for float64 models), as HF's torch path, the fla kernels and the verify kernel do.
+q and k are l2-normalized, q is scaled by ``Dk ** -0.5``, and value head h reads key head ``h // (HV / Hk)``. Everything
+is computed in ``compute_dtype``: float32, or float64 for a float64 model.
 
-Block form (the chunkwise delta rule of Yang et al., applied to one block of C rows; ``G_t = g_1 + .. + g_t``):
+Over a block of C rows (the chunkwise delta rule of Yang et al.; ``G_t = g_1 + .. + g_t``):
 
     S_t = e^{G_t} S_0 + sum_{r <= t} e^{G_t - G_r} k_r u_r^T
     L[t, r] = beta_t e^{G_t - G_r} (k_t . k_r)  (r < t),   P[t, r] = e^{G_t - G_r} (q_t . k_r)  (r <= t)
     U = (I + L)^{-1} [diag(beta) V - diag(beta e^G) K S_0]
     O = diag(e^G) Q S_0 + P U
 
-One unit-lower-triangular solve per (row group, head) and a few batched matmuls, differentiable, no per-step
-state. ``e^{G_t - G_r}`` is formed from segment sums (never a difference of two long cumulative sums), and the
-entries above the diagonal are ``-inf`` before the ``exp`` (exact zeros, zero gradient).
+so a block needs one triangular solve per head and a few matrix products. A row with ``g = 0`` and ``beta = 0`` leaves
+the state unchanged, which :func:`advance_rows` uses to pad groups of rows to a common length.
 
-Identity rows. A row with ``g = 0`` and ``beta = 0`` leaves the state unchanged (alpha = 1, u = 0), so a group
-of rows can be padded to a common length: :func:`advance_rows` uses this to advance many states by different
-numbers of rows in one batched call (the state capture of the context pass and the late-view memory at the
-endpoint e).
-
-JumpSpec's two uses (``mode``):
-
-* ``"scan"``: rows that are target rows (the context pass, the tail verify rows of training, decode's verify
-  rows): the true recurrence from the given state.
-* ``"split"``: MASK rows (the 27B convention, ``mask_mode: split``): the frozen state is read, never written,
-  plus the block's own writes from a zero memory: ``o_t = S_0^T q_t + S_blk,t^T q_t``, causal in the block.
+``mode``: ``"scan"`` continues the recurrence from the given state. ``"split"`` reads the given state unchanged and adds
+the block's own writes from an empty memory.
 """
 
 from __future__ import annotations

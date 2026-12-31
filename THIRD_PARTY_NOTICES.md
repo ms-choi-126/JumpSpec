@@ -2,7 +2,7 @@
 
 ## DSpine training code in SpecForge
 
-`src/jumpspec/model/rlc.py` adapts the refinement head of DSpine (`specforge/modeling/draft/dspine.py`, last changed
+`src/jumpspec/model/refinement_head.py` adapts the refinement head of DSpine (`specforge/modeling/draft/dspine.py`, last changed
 in commit `124937d` and since removed) from [SpecForge](https://github.com/sgl-project/SpecForge). So does
 `spec_decode/jumpspec/head.py` in `integrations/vllm/jumpspec.patch`. Changes: the head runs once after the last draft layer, the
 transfer codes are built from the target's own LM head, and the parts that JumpSpec does not use are removed.

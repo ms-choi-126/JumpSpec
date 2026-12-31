@@ -1,29 +1,16 @@
 #!/usr/bin/env python3
-"""Select JumpSpec's 600K epoch corpus out of a prepared split and write it as the trainer's split (CPU only).
+"""Select the training corpus of one epoch, 600,000 rows, from the output of prepare_data.py (CPU only).
 
-    python -m jumpspec.train.corpus600k <prepared_dir> --out <dir>      # <prepared_dir> from prepare_data.py
+    python -m jumpspec.train.corpus600k <prepared_dir> --out <dir>
 
-Run it on ``prepare_data.py``'s output (max_len 4096: rows over it dropped, none cut; prompt > 2048,
-U+FFFD and non-NFC dropped; heldout split by source_id):
+1. Rows with the same or nearly the same prompt are reduced to one. Near duplicates are found with MinHash over 5-grams
+   of the prompt's tokens (128 hashes, 32 bands of 4, at least 0.9 equal). The held-out rows are not compared.
+2. The targets are 210K chat, 150K STEM, 120K math and 120K code rows. If a domain has fewer rows, the others fill the
+   gap in proportion to their targets.
+3. Within a domain, the rows are chosen in the order of a hash of their source id.
 
-1. Exact-duplicate prompts (sha1 of the prompt token ids) and near-duplicate prompts are reduced to one row per
-   cluster. Near duplicates: MinHash over prompt token 5-grams, 128 hashes (``np.random.RandomState(20261119)``
-   constants, modulus 2^31 - 1), LSH 32 bands x 4 rows; a row joins the cluster of the first row of its bucket when the
-   two signatures agree on >= 0.9 of the hashes. Rows of a bucket are not compared with each other, so some near
-   duplicates stay. The kept row of a cluster has the smallest sha256(source_id). The held-out rows are not compared:
-   prepare_data keeps their conversations and exact prompts out of the training rows, not their near duplicates.
-2. Domain targets chat 210K, STEM 150K, math 120K, code 120K (code = Nemotron code + CodeAlpaca + the new code
-   prompts), total 600K. A domain with fewer rows than its target gives all its rows; the shortfall goes to the other
-   domains in proportion to their targets, repeated until no domain is short (largest-remainder rounding).
-3. Inside a domain the rows are taken in sha256(ORDER_TAG + source_id) order; the selected rows are written in
-   row_index order (the prepared train shards concatenated in file order). The trainer's EpochOrder shuffles them.
-
-Output (``--out``): ``train/shard-*.{ids.npy,meta.npz}`` (the prepared format, every row compared with its source),
-``heldout`` (a copy of the prepared heldout, which came from the heldout reference), ``selection.tsv.gz`` (draw,
-row_index, row_id, source_id), ``cluster_roots.npy``, ``manifest.json``: counts per stage and per domain (prepare's
-read / invalid / drop counts, after dedup, allocation, out), the sha256 of the tsv, of the row_id list and of every
-shard, the sha256 of the prepared manifest and its tokenizer record (revision + file sha256), and the epoch: usable
-rows (a valid anchor under block 15 and max_len 4096) and steps = usable // 32.
+The output has the format of prepare_data.py, with ``selection.tsv.gz`` (the chosen rows) and a ``manifest.json`` with
+the counts of every stage, the sha256 of every shard and the number of steps per epoch.
 """
 
 from __future__ import annotations
@@ -243,7 +230,7 @@ def epoch_info(prompt_len: np.ndarray, length: np.ndarray, row_id: np.ndarray, s
 
 def run(prepared, out, targets=None, total: int | None = None, shard_rows: int = 50_000,
         min_rows: int | None = None, exclude_row_ids=None) -> dict:
-    """``min_rows``: refuse (before writing anything) when fewer rows than this can be selected; any row count other
+    """``min_rows``: stop before writing anything if fewer rows than this can be selected; any row count other
     than the target total prints a NOTE. ``exclude_row_ids`` (a path or a set): see ``select``."""
     t0 = time.time()
     prepared, out = Path(prepared), Path(out)
@@ -265,7 +252,7 @@ def run(prepared, out, targets=None, total: int | None = None, shard_rows: int =
         print(f"NOTE: {counts['rows_out']:,} rows selected, not {want:,} (rows after dedup "
               f"{counts['rows_after_dedup']:,}; allocation {counts['allocation']})", file=sys.stderr, flush=True)
     if min_rows is not None and counts["rows_out"] < min_rows:
-        raise SystemExit(f"REFUSED: only {counts['rows_out']:,} rows can be selected, below the floor {min_rows:,} "
+        raise SystemExit(f"only {counts['rows_out']:,} rows can be selected, below the floor {min_rows:,} "
                          "(--min-rows); nothing written")
     src = read_split(prepared)
     check_disjoint(src, chosen, read_split(prepared, "heldout"))
@@ -342,7 +329,7 @@ def run(prepared, out, targets=None, total: int | None = None, shard_rows: int =
         "exclude_row_ids": excl_rec if excl_rec else (None if not exclude_row_ids else
                                                        {"rows": len(exclude_row_ids)}),
     }
-    if pman.get("smoke_only"):         # a SMOKE-ONLY prepared view stays SMOKE-ONLY (the trainer refuses it for training)
+    if pman.get("smoke_only"):         # kept, so that only a smoke config trains on it
         manifest = {"smoke_only": True, "label": pman.get("label", "SMOKE-ONLY"), **manifest}
     manifest["seconds"] = round(time.time() - t0, 1)
     (part / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
@@ -356,7 +343,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--shard-rows", type=int, default=50_000)
     ap.add_argument("--min-rows", type=int, default=590_000,
-                    help="refuse when fewer rows can be selected (a NOTE for any count other than 600,000)")
+                    help="stop if fewer rows can be selected (a NOTE for any count other than 600,000)")
     ap.add_argument("--exclude-row-ids", default=None,
                     help="OFF by default (a recipe change): drop these train rows and their duplicate clusters "
                          "before the allocation")
