@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from jumpspec.train import gen_corpus as GC
 from jumpspec.train import prepare_data as PD
@@ -366,3 +367,26 @@ def test_generate_refuses_overwrite_and_resumes_complete(tmp_path):
     args.resume = True
     assert GC.generate(args, engine=eng) == 0 and eng.calls == []          # nothing left to do
     assert len(out.read_text().splitlines()) == 1
+
+
+def test_generate_resumes_a_run_that_wrote_nothing_and_names_a_bad_prompt(tmp_path):
+    inp = tmp_path / "in-0.jsonl"
+    _write(inp, [{"id": "extra-math-r0", "conversations": [{"role": "user", "content": "q"},
+                                                      {"role": "assistant", "content": ""}]}])
+    args = argparse.Namespace(input=str(inp), output=str(tmp_path / "out-0.jsonl"), model="mock", resume=True,
+                              verify_weights=False)
+    assert GC.generate(args, engine=_MockEngine()) == 0 and (tmp_path / "out-0.jsonl").exists()
+
+    class Refuses:
+        def apply_chat_template(self, *a, **k):
+            raise RuntimeError("System message must be at the beginning.")
+    with pytest.raises(SystemExit, match="input line 3, answer at turn 2.*beginning"):
+        GC.precheck(Refuses(), [(2, 1, [{"role": "user", "content": "q"}])], 100)
+
+
+def test_an_existing_folder_is_not_replaced(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "notes.txt").write_text("mine")
+    with pytest.raises(SystemExit, match="exists"):
+        _build(tmp_path, "data")
+    assert (tmp_path / "data" / "notes.txt").read_text() == "mine"

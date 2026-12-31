@@ -297,7 +297,11 @@ def precheck(tokenizer, requests, max_model_len: int) -> tuple[list, int, int]:
     kept, over, mismatch = [], 0, 0
     for item in requests:
         msgs = item[2]
-        text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        try:
+            text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except Exception as e:                       # jinja2's error does not say which prompt it is
+            raise SystemExit(f"input line {item[0] + 1}, answer at turn {item[1] + 1}: the target's template refuses the "
+                             f"messages before it: {e}") from e
         try:
             if qwen38_prompt_reference(msgs, enable_thinking=False) != text:
                 mismatch += 1
@@ -331,7 +335,7 @@ def generate(args: argparse.Namespace, engine=None) -> int:
                                                                  "data_parallel_size", "seed", "chunk_size",
                                                                  "train_max_length")},
                 "template_changed_rows": allow_changed}
-    if args.resume and not manifest_path.exists():
+    if args.resume and not manifest_path.exists() and out_path.exists():    # neither: stopped before the first chunk
         raise SystemExit(f"--resume: no ledger {manifest_path.name} next to {out_path}; it cannot be continued "
                          "(move the output away to start this shard again)")
     if args.resume and manifest_path.exists():           # checked before the engine is loaded (minutes on a GPU)

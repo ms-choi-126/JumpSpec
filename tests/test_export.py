@@ -14,7 +14,9 @@ from test_jumpspec_step import make_model
 def test_export(tmp_path):
     model = make_model("scan")
     save_adapters(model, tmp_path / "adapters.pt",
-                  extra={"config": {"lr": 1.0, "train_data": "/private/path"}, "step": 7})
+                  extra={"config": {"lr": 1.0, "train_data": "/private/path"}, "step": 7,
+                         "guard": {"lr_scale": 0.7, "rollbacks": [{"alarm_step": 5, "to_step": 2, "lr_scale": 0.7, "from": {
+                             "ckpt": "/private/path"}}]}})
     cfg = export(tmp_path, tmp_path / "out")
     assert cfg == json.loads((tmp_path / "out/jumpspec_config.json").read_text())
     assert cfg["draft_start_layer"] == model.L0 and cfg["num_hidden_layers"] == model.n
@@ -33,6 +35,7 @@ def test_export(tmp_path):
 
     record = json.loads((tmp_path / "out/training.json").read_text())
     assert record["step"] == 7 and record["config"] == {"lr": 1.0}
+    assert record["lr_scale"] == 0.7 and record["rollbacks"] == [{"alarm_step": 5, "to_step": 2, "lr_scale": 0.7}]
     with pytest.raises(FileExistsError):
         export(tmp_path, tmp_path / "out")
 

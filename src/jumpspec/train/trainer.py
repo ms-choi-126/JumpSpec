@@ -617,7 +617,7 @@ def save_checkpoint(out: Path, step: int, model: JumpSpec, masters: Masters, opt
         (tmp / "world.json").write_text(json.dumps(world_record(layout), indent=1))
     # the export reads its provenance from adapters.pt (an epoch2_3 dir has no manifest.json of its own)
     save_adapters(model, tmp / "adapters.pt", extra={"config": cfg, "step": step, "corpus_manifest_sha256": corpus_sha256,
-                                                     "run": run_record})
+                                                     "run": run_record, **({"guard": guard["record"]} if guard else {})})
     torch.save({"step": step, "config": cfg, "masters": masters.state_dict(), "optimizer": opt.state_dict(),
                 "data_rng": data_rng.bit_generator.state, "torch_rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
@@ -661,7 +661,10 @@ def prune_checkpoints(out: Path, cfg: dict) -> list[str]:
     old = [p for p in on if p.name not in protected][:-keep] + [p for p in done if p not in on and on and p < on[-1]]
     import shutil
 
+    # renamed first: a kill while it is deleted must not leave half a checkpoint under its name
     for p in old:
+        p.rename(p.with_name(f"deleting-{p.name}"))
+    for p in out.glob("deleting-ckpt-*"):
         shutil.rmtree(p)
     return [p.name for p in old]
 

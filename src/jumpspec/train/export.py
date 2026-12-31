@@ -61,6 +61,9 @@ def export_state(state: dict, base_model: str = TARGET_REPO) -> tuple[dict, dict
     extra = state.get("extra", {})
     record = {"step": extra.get("step"), "seed": meta["seed"], "config": extra.get("config"),
               "corpus_manifest_sha256": extra.get("corpus_manifest_sha256")}
+    if guard := extra.get("guard"):                 # the learning rates that ran are the schedule times lr_scale
+        record["lr_scale"] = guard["lr_scale"]
+        record["rollbacks"] = [{k: r[k] for k in ("alarm_step", "to_step", "lr_scale")} for r in guard["rollbacks"]]
     return {n: t.detach().contiguous().clone() for n, t in tensors.items()}, config, record
 
 

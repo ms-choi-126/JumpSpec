@@ -626,10 +626,10 @@ index 1e7f0e9..e0695f9 100644
      rejectable drafts: a first-decode-step request must keep its 1-token span
 diff --git a/tests/v1/spec_decode/test_jumpspec.py b/tests/v1/spec_decode/test_jumpspec.py
 new file mode 100644
-index 0000000..e6fbf68
+index 0000000..3d8c357
 --- /dev/null
 +++ b/tests/v1/spec_decode/test_jumpspec.py
-@@ -0,0 +1,669 @@
+@@ -0,0 +1,670 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""JumpSpec's adapter format, launch checks and refinement head, and end-to-end
@@ -723,7 +723,7 @@ index 0000000..e6fbf68
 +        ({}, {"format_version": 2}, "format_version 2"),
 +        ({}, {"draft_start_layer": 4}, "draft_start_layer 4"),
 +        ({}, {"block_size": 0}, "block_size 0"),
-+        ({}, {"lora_rank": 3}, "do not have rank 3"),
++        ({}, {"lora_rank": 3}, "expected matrices of rank 3"),
 +        ({}, {"unknown_field": 1}, "unknown_field"),
 +    ],
 +)
@@ -822,6 +822,7 @@ index 0000000..e6fbf68
 +        (False, _overrides(architectures=["LlamaForCausalLM"]), "Qwen3ForCausalLM"),
 +        (False, _overrides(head_dtype="float32"), "head_dtype"),
 +        (False, _overrides(layer_scale=True), "layer_scale"),
++        (False, {"model": {"runner": "pooling"}}, "--runner generate"),
 +        (False, {"model": {"dtype": "float16"}}, "--dtype bfloat16"),
 +        (False, {"model": {"quantization": "fp8"}}, "unquantized"),
 +        (True, {"model": {"language_model_only": False}}, "--language-model-only"),
@@ -2327,10 +2328,10 @@ index 0000000..c587d07
 +    )
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py
 new file mode 100644
-index 0000000..17bea76
+index 0000000..31f0d67
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/config.py
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,255 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import copy
@@ -2485,6 +2486,7 @@ index 0000000..17bea76
 +        min_budget = 1 + spec_config.num_speculative_tokens
 +        checks = [
 +            (not current_platform.is_cuda(), "run on a CUDA device"),
++            (model_config.runner_type != "generate", "set --runner generate"),
 +            (
 +                model_config.architecture not in SUPPORTED_ARCHITECTURES,
 +                (
@@ -2506,7 +2508,9 @@ index 0000000..17bea76
 +                f"set --dtype bfloat16 (got {model_config.dtype})",
 +            ),
 +            (
-+                model_config.head_dtype != model_config.dtype,
++                # Pooling models get a float32 head by default.
++                model_config.runner_type == "generate"
++                and model_config.head_dtype != model_config.dtype,
 +                (
 +                    "remove head_dtype from --hf-overrides "
 +                    f"(got {model_config.head_dtype})"

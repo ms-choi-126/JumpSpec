@@ -52,7 +52,8 @@ def main(argv=None) -> int:
     ap.add_argument("--epochs", type=int, choices=range(2, MAX_EPOCHS + 1), default=DEFAULT_EPOCHS)
     a = ap.parse_args(argv)
     cfg = json.loads(Path(a.template).read_text())
-    cfg.update({"target_snapshot": a.target_snapshot, "train_data": a.train_data, "heldout_data": a.heldout_data})
+    cfg.update({"target_snapshot": os.path.abspath(a.target_snapshot),
+                "train_data": os.path.abspath(a.train_data), "heldout_data": os.path.abspath(a.heldout_data)})
     E = steps_per_epoch(TrainShards(a.train_data, ns=cfg["block"]), cfg["max_len"], cfg["block"], cfg["seqs_per_step"])
     full = validate(dict(cfg, steps=max(E, 1)))
     if os.environ.get("JUMPSPEC_TEST_MODE") != "1":

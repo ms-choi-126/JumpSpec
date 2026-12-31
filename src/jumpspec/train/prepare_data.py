@@ -748,6 +748,8 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
         raise SystemExit(f"--max-len {cfg.max_len} must exceed max_prompt {cfg.max_prompt}")
     t0 = time.time()
     out = Path(cfg.out)
+    if out.exists():
+        raise SystemExit(f"REFUSING: {out} exists. Give a new folder.")
     _W.update(tok=tok, cat_of=cfg.cat_of, max_len=cfg.max_len, max_prompt=cfg.max_prompt,
               windows=[s.window for s in cfg.sources])
     tasks = chunk_ranges(cfg.sources, cfg.limit_bytes)
@@ -904,10 +906,6 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
     manifest["output_files"] = output_files(tmp)
     manifest["elapsed_s"] = round(time.time() - t0, 1)
     (tmp / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False, default=str) + "\n")
-    if out.exists():
-        old = Path(str(out) + f".old-{os.getpid()}")
-        out.rename(old)
-        shutil.rmtree(old)
     tmp.rename(out)
     return manifest
 
@@ -969,6 +967,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="record PATH's sha256 under manifest bound_inputs[NAME] (the stage runner compares them to "
                          "refuse a split made from other inputs)")
     args = ap.parse_args(argv)
+    if args.heldout_rows < 1:
+        ap.error("--heldout-rows: the trainer needs at least one held-out row")
+    if Path(args.out).exists():
+        ap.error(f"--out {args.out} exists. Give a new folder.")
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     bound = {}
     for b in args.bind:
