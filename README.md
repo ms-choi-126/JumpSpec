@@ -18,8 +18,8 @@ half of the target's layers draft a block of tokens in parallel, reading the pre
 verification already filled. There is no separate draft model to load, and the unmodified target verifies every token, so
 the output distribution stays the same.
 
-- **Fast on Qwen3.8-27B.** 4.31× the speed of autoregressive decoding, against 3.86× for DSpine, the fastest baseline
-  (+12%), with greedy decoding on a GB300.
+- **Fast on Qwen3.8-27B.** 4.36× the speed of autoregressive decoding, against 3.83× for DSpine, the fastest baseline
+  (+14%), with greedy decoding on a GB300.
 - **Fast across models.** 3.86–4.97× the speed of autoregressive decoding over 11 benchmarks, and the fastest method in
   all nine pairings of three smaller models and three GPUs with greedy decoding.
 - **More tokens per round.** 21% more than DSpine, the fastest baseline, on Qwen3-8B.
