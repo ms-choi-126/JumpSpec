@@ -2,8 +2,8 @@
 
 ## SpecForge
 
-`src/jumpspec/model/refinement_head.py` and `spec_decode/jumpspec/head.py` in `integrations/vllm/jumpspec.patch` contain modified
-code from [SpecForge](https://github.com/sgl-project/SpecForge).
+`src/jumpspec/model/refinement_head.py`, `speculative/jumpspec_head.py` in `integrations/sglang/jumpspec.patch` and
+`spec_decode/jumpspec/head.py` in `integrations/vllm/jumpspec.patch` contain modified code from [SpecForge](https://github.com/sgl-project/SpecForge).
 
 ```
 MIT License
