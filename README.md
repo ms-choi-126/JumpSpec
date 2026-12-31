@@ -77,8 +77,9 @@ Qwen3.8-27B, sampling, larger batches and longer contexts are on the
 
 JumpSpec runs in SGLang and vLLM for Qwen3.8-27B and the Qwen3 models. Llama is not supported yet. Both need one NVIDIA
 GPU per replica and an unquantized bfloat16 target. The adapter
-sets the first draft layer and the block size. Both integrations draft in bfloat16 and are slower than the results
-above, which come from our research engine with quantized draft weights.
+sets the first draft layer and the block size. The adapters are trained and measured with thinking turned off. Both
+integrations draft in bfloat16 and are slower than the results above, which come from our research engine with quantized
+draft weights.
 
 ### SGLang
 
