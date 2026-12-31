@@ -4,7 +4,7 @@
 #   bash integrations/sglang/check.sh --adapter RUN/adapter [--model Qwen/Qwen3.8-27B] [--gpu 0]
 #
 # SGLANG_DIR   where SGLang and its environment go (default: ./sglang-jumpspec-install). It must be a new folder or one
-#              this script made: nothing in any other folder is touched. Needs git, uv and an NVIDIA GPU.
+#              this script made: nothing in any other folder is touched. Needs git, uv, the CUDA 13 toolkit and an NVIDIA GPU.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BASE=66c73aedf5a377331a89a5c903868017a74d2094
@@ -14,6 +14,12 @@ WANT="$BASE $(git hash-object "$HERE/jumpspec.patch")"
 
 die() { echo "check.sh: $*" >&2; exit 1; }
 has() { grep -qx "$1" "$OWNER"; }
+
+# SGLang compiles kernels while it serves, with the first CUDA toolkit it finds in this order
+NVCC=$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)
+[[ -z "${CUDA_HOME:-${CUDA_PATH:-}}" ]] || NVCC="${CUDA_HOME:-$CUDA_PATH}/bin/nvcc"
+CUDA=$("$NVCC" --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\..*/\1/p') || true
+[[ "${CUDA:-0}" -ge 13 ]] || die "SGLang needs the CUDA 13 toolkit. $NVCC is ${CUDA:+from CUDA }${CUDA:-missing}. Set CUDA_HOME to a CUDA 13 toolkit."
 
 if [[ -e "$DIR" && ! -f "$OWNER" ]]; then
   [[ -d "$DIR" && -z "$(ls -A "$DIR")" ]] || die "$DIR exists and was not made by this script. Set SGLANG_DIR to a new folder."
