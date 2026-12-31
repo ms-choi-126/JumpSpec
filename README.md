@@ -126,11 +126,11 @@ VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT=$C SETUPTOOLS_SCM_PRETEND_V
   uv pip install -e . --torch-backend=auto
 
 vllm serve Qwen/Qwen3.8-27B \
-  --language-model-only --no-enable-prefix-caching \
+  --language-model-only --no-enable-prefix-caching --max-num-seqs 128 \
   --speculative-config '{"method": "jumpspec", "model": "ADAPTER_DIR"}'
 ```
 
-Qwen3 targets do not need the two flags on the second line.
+Qwen3 targets do not need the flags on the second line.
 
 ## Train your own
 
