@@ -104,6 +104,9 @@ python -m sglang.launch_server \
   --jumpspec-adapter-path ADAPTER_DIR
 ```
 
+To stop at a fixed text, use `stop`. With `stop_regex`, SGLang can send the first part of a match before it stops, with
+and without JumpSpec.
+
 On one 80 GB GPU, add `--mem-fraction-static 0.9 --max-mamba-cache-size 80` to serve Qwen3.8-27B with 16 concurrent
 requests. The default cache size allows only 2.
 

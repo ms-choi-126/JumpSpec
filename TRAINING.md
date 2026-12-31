@@ -39,10 +39,11 @@ python -m jumpspec.train.prepare_data --out prepared --snapshot $SNAP --extra-ge
 python -m jumpspec.train.corpus600k prepared --out DATA
 ```
 
-An interrupted `generate` continues with `--resume`. The last step stops below 590,000 rows. For a smaller corpus set
-`--min-rows`, and `--heldout-rows` in `prepare_data` (2,000 by default). Keep `DATA`: a run only continues on the build
-it started with, not on a second build of the same rows. Training needs more than 6,431 rows, because the learning rate
-warms up over 200 steps. The description at the top of each file gives every rule.
+`plan` needs a new folder, and `prepare_data` needs the output of every shard. An interrupted `generate` continues with
+`--resume`. The last step stops below 590,000 rows. For a smaller corpus set `--min-rows`, and `--heldout-rows` in
+`prepare_data` (2,000 by default). Keep `DATA`: a run only continues on the build it started with, not on a second build
+of the same rows. Training needs more than 6,431 rows, because the learning rate warms up over 200 steps. The
+description at the top of each file gives every rule.
 
 ## 2. Train
 

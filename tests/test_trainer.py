@@ -5,6 +5,7 @@ checkpoint."""
 from __future__ import annotations
 
 import json
+import shutil
 import math
 import socket
 
@@ -288,3 +289,18 @@ def test_keep_last_never_deletes_epoch_end_checkpoints(tmp_path):
                                                                         "ckpt-00000006"]
     ev = [json.loads(x) for x in (tmp_path / "a/metrics.jsonl").read_text().splitlines()]
     assert sum(len(e["removed"]) for e in ev if e.get("event") == "pruned") == 3
+
+
+def test_only_the_runs_own_checkpoints_are_pruned(tmp_path):
+    _data(tmp_path)
+    cfg, out = tiny_cfg(tmp_path, steps=4, ckpt_every=1, keep_last=1), tmp_path / "a"
+    run(cfg, str(out), stop_after=2)
+    mine = ["deleting-ckpt-notes", "deleting-ckpt-00000007.backup", "notes"]
+    for name in mine:
+        (out / name).mkdir()
+        (out / name / "notes.md").write_text("mine")
+    shutil.copytree(out / "ckpt-00000002", out / "ckpt-00000009.backup")            # nor is a copy resumed from
+    shutil.copytree(out / "ckpt-00000002", out / "deleting-ckpt-00000001")          # left by a kill during the deletion
+    run(cfg, str(out), resume=True)
+    assert sorted(p.name for p in out.iterdir() if p.is_dir()) == sorted(["ckpt-00000004", "ckpt-00000009.backup", *mine])
+    assert all((out / name / "notes.md").read_text() == "mine" for name in mine)

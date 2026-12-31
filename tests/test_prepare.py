@@ -390,3 +390,60 @@ def test_an_existing_folder_is_not_replaced(tmp_path):
     with pytest.raises(SystemExit, match="exists"):
         _build(tmp_path, "data")
     assert (tmp_path / "data" / "notes.txt").read_text() == "mine"
+
+
+def test_the_outputs_of_a_plan_are_all_there_and_its_own(tmp_path):
+    """gen_corpus plan, then one output per input: one missing or one of an earlier plan is refused."""
+    idx = {"prompt_sha256": [], "source_ids": [], "pool": None, "pool_sha256": None}
+
+    def plan(name, n):
+        pf = tmp_path / f"{name}.jsonl"
+        _write(pf, [{"id": f"extra-math-{name}{i}", "conversations": [{"role": "user", "content": f"{name} {i}"}]}
+                    for i in range(n)])
+        GC.plan([str(pf)], idx, str(tmp_path / name), 3)
+        outs = []
+        for k in range(min(n, 3)):                          # with 2 prompts the third input is empty
+            args = argparse.Namespace(input=str(tmp_path / name / f"in-{k}.jsonl"), model="mock", resume=False,
+                                      output=str(tmp_path / name / f"out-{k}.jsonl"), verify_weights=False)
+            assert GC.generate(args, engine=_MockEngine()) == 0
+            outs.append(args.output)
+        return outs
+
+    new, old = plan("new", 6), plan("old", 6)
+    assert PD.extra_sources(new)[1] == [] and PD.extra_sources(plan("two", 2))[1] == []
+    assert any("no output of in-2.jsonl" in f for f in PD.extra_sources(new[:2])[1])
+    for end in ("", ".manifest.json"):
+        Path(new[2] + end).write_bytes(Path(old[2] + end).read_bytes())
+    fail = PD.extra_sources(new)[1]
+    assert any("not made from an input" in f for f in fail) and any("no output of in-2.jsonl" in f for f in fail)
+    with pytest.raises(SystemExit, match="earlier plan"):
+        plan("new", 6)
+
+
+def test_generate_resumes_after_only_the_ledger_was_written(tmp_path):
+    inp, out = tmp_path / "in-0.jsonl", tmp_path / "out-0.jsonl"
+    _write(inp, [{"id": "extra-math-r0", "conversations": [{"role": "user", "content": "q"},
+                                                      {"role": "assistant", "content": ""}]}])
+    args = argparse.Namespace(input=str(inp), output=str(out), model="mock", resume=False, verify_weights=False)
+    assert GC.generate(args, engine=_MockEngine()) == 0
+    led = Path(str(out) + ".manifest.json")
+    led.write_text(json.dumps(json.loads(led.read_text()) | {"status": "in-progress", "rows_written": 0,
+                                                             "bytes_written": 0, "requests_done": 0,
+                                                             "turns_regenerated": 0}))
+    out.unlink()
+    args.resume = True
+    assert GC.generate(args, engine=_MockEngine()) == 0 and len(out.read_text().splitlines()) == 1
+
+
+def test_a_train_budget_is_met_or_refused(tmp_path):
+    rows = [_row(f"extra-math-t{i}", "the same question" if i < 3 else f"question {i}", "an answer " * 30) for i in range(9)]
+    _write(tmp_path / "gen-0.jsonl", rows)
+    _ledger(tmp_path / "gen-0.jsonl", len(rows))
+    held = {"extra-math-t0"}                                 # t1 and t2 have its prompt: 6 rows are left
+    for n in (4, 6):
+        man = _build(tmp_path, f"n{n}", heldout_ids=held, train_rows=n)
+        assert man["splits"]["train"]["rows"] == n and man["rules"]["train_rows_dropped_for_a_heldout_prompt"] == 2
+    with pytest.raises(SystemExit, match="only 6 rows"):
+        _build(tmp_path, "n7", heldout_ids=held, train_rows=7)
+    with pytest.raises(SystemExit, match="no kept row has an id"):
+        _build(tmp_path, "none", heldout_ids={"other"})

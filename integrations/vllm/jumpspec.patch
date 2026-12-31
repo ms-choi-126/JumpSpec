@@ -2949,7 +2949,7 @@ index 0000000..6f04186
 +        return candidates.gather(2, torch.stack(chain, dim=1)).squeeze(-1)
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py
 new file mode 100644
-index 0000000..bfe3d87
+index 0000000..0fb6456
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/lora.py
 @@ -0,0 +1,172 @@
@@ -3019,7 +3019,7 @@ index 0000000..bfe3d87
 +        self.lora_b = [
 +            require_finite(
 +                "lora_b * lora_scale",
-+                (factors.b.to(torch.float32) * scale).to(**like),
++                factors.b.to(**like) * scale,
 +            )
 +            for factors, _ in parts
 +        ]

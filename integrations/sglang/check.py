@@ -125,7 +125,8 @@ class Server:
         chosen, best = meta["input_token_logprobs"][-len(ids):], meta["input_top_logprobs"][-len(ids):]
         if [t for _, t, *_ in chosen] != ids or len(best) != len(ids):
             raise SystemExit("FAIL  the target returned no score for some tokens of an answer")
-        return [b[0][0] - c[0] for b, c in zip(best, chosen)]
+        pairs = [(b[0][0], c[0]) for b, c in zip(best, chosen)]         # a score that is not finite arrives as null
+        return [math.nan if None in p else p[0] - p[1] for p in pairs]
 
 
 def run(server, prompts, tokens):

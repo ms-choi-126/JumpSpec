@@ -74,6 +74,7 @@ import argparse
 import contextlib
 import json
 import math
+import re
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -161,7 +162,8 @@ def validate(cfg: dict) -> dict:
     if cfg["hc_forks"] != 1 or float(cfg["hc_fork_weight"]) != 1.0:
         raise ValueError("hc_forks must be 1 at hc_fork_weight 1.0: the HC fork (x_L0[e]) trains the published "
                          "decode rule fork=accepted")
-    for key in ("steps", "warmup_steps", "anchors", "seqs_per_step", "mask_chunk", "max_len"):
+    for key in ("steps", "warmup_steps", "anchors", "seqs_per_step", "mask_chunk", "max_len", "k", "block", "rank",
+                "late_bonus_rank", "r_lc_topk", "r_lc_rank", "r_lc_message"):
         v = cfg[key]
         if isinstance(v, bool) or not isinstance(v, int) or v < (0 if key == "warmup_steps" else 1):
             raise ValueError(f"{key} must be a positive integer")
@@ -597,8 +599,13 @@ def stop_request(path: Path) -> int:
     return STOP_AT_CKPT if text == "ckpt" else STOP_NOW
 
 
+def checkpoints(out: Path) -> list[Path]:
+    """The finished checkpoints of a run, oldest first: only names that save_checkpoint gives, not a copy beside them."""
+    return sorted(p for p in out.glob("ckpt-*") if re.fullmatch(r"ckpt-\d{8}", p.name) and (p / "trainer.pt").exists())
+
+
 def latest_ckpt(out: Path) -> Path | None:
-    c = sorted(p for p in out.glob("ckpt-*") if not p.name.endswith(".tmp") and (p / "trainer.pt").exists())
+    c = checkpoints(out)
     return c[-1] if c else None
 
 
@@ -656,7 +663,7 @@ def prune_checkpoints(out: Path, cfg: dict) -> list[str]:
     if keep <= 0:
         return []
     protected = {f"ckpt-{s:08d}" for s in cfg["checkpoint_steps"]}
-    done = sorted(p for p in out.glob("ckpt-*") if not p.name.endswith(".tmp") and (p / "trainer.pt").exists())
+    done = checkpoints(out)
     on = [p for p in done if not (p / GUARD.OFF_SCHEDULE).exists()]
     old = [p for p in on if p.name not in protected][:-keep] + [p for p in done if p not in on and on and p < on[-1]]
     import shutil
@@ -664,8 +671,9 @@ def prune_checkpoints(out: Path, cfg: dict) -> list[str]:
     # renamed first: a kill while it is deleted must not leave half a checkpoint under its name
     for p in old:
         p.rename(p.with_name(f"deleting-{p.name}"))
-    for p in out.glob("deleting-ckpt-*"):
-        shutil.rmtree(p)
+    for p in out.glob("deleting-ckpt-*"):           # also what such a kill left, but no other folder
+        if re.fullmatch(r"deleting-ckpt-\d{8}", p.name):
+            shutil.rmtree(p)
     return [p.name for p in old]
 
 
@@ -1023,8 +1031,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         if alarm is not None:                       # before the optimizer step: this batch changes nothing
             start, drv_state, drv_state_hc = roll_back(
                 alarm, step, out, cfg, masters, opt, data_rng, device, on, lead, log, guard, guard_rec, drv_state_hc, corpus_sha)
-            segments[-1]["to_step"] = min(segments[-1]["to_step"], start)
-            segments.append(dict(segments[-1], from_step=start + 1, to_step=start))
+            now = dict(segments[-1], from_step=start + 1, to_step=start)
+            segments[:] = [dict(s, to_step=min(s["to_step"], start)) for s in segments if s["from_step"] <= start] + [now]
             step, t_start = start, time.time()
             continue
         lr = set_lr(opt, cfg, step, guard_rec["lr_scale"])

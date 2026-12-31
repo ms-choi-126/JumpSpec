@@ -80,6 +80,20 @@ def test_rollback_repeats_the_steps_at_a_lower_lr(tmp_path):
     assert a["drv_norm"] == b["drv_norm"] and a["drv_norm_hc"] == b["drv_norm_hc"]
 
 
+def test_the_world_record_has_no_overlap_after_a_rollback(tmp_path):
+    """Resumed at step 4, back to step 2 at once: what was trained is 1-2 and then 3-6."""
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=6, ckpt_every=2, keep_last=9, guard=dict(RULE, window=1, hits=1, loss_rise=1e9, gnorm_factor=1e9))
+    run(cfg, str(tmp_path / "a"), stop_after=4)
+    real, G.Guard.see = _alarm_at({1})
+    try:
+        run(cfg, str(tmp_path / "a"), resume=True)
+    finally:
+        G.Guard.see = real
+    segments = json.loads((tmp_path / "a/ckpt-00000006/world.json").read_text())["segments"]
+    assert [(s["from_step"], s["to_step"]) for s in segments] == [(1, 2), (3, 6)]
+
+
 def test_the_next_epoch_keeps_the_lower_lr_after_a_resume(tmp_path):
     """The next epoch writes to another directory; a resume of it must still find the rollback of the one before."""
     from jumpspec.train.trainer import epochs_config, latest_ckpt

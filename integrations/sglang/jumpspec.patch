@@ -494,6 +494,23 @@ index 32ed5fb7..fa55cbf1 100644
          if watermark_requires_exact_acceptance(algorithm):
              raise UpdateRejected(
                  f"Updating {key} is rejected because {algorithm.name} watermarking requires "
+diff --git a/python/sglang/srt/managers/scheduler_components/output_streamer.py b/python/sglang/srt/managers/scheduler_components/output_streamer.py
+index 7c625dc4..a7b9ec82 100644
+--- a/python/sglang/srt/managers/scheduler_components/output_streamer.py
++++ b/python/sglang/srt/managers/scheduler_components/output_streamer.py
+@@ -615,8 +615,12 @@ class _GenerationStreamAccumulator:
+                     # check_match_stop_str_prefix if  tail_str's suffix match stop_str prefix
+                     should_output &= not req.check_match_stop_str_prefix()
+             else:
++                # Text sent here cannot be taken back, and nobody reads it before
++                # the end: hold back what may belong to a stop.
+                 should_output = (
+                     len(req.output_ids) % self.default_force_stream_interval == 0
++                    and not req.sampling_params.stop_regex_strs
++                    and not req.check_match_stop_str_prefix()
+                 )
+ 
+         if not should_output:
 diff --git a/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py b/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py
 index 4fa5d3d5..f956cf1f 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/spec_aux_hidden_state.py

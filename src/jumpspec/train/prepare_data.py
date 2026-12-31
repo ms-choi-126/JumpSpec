@@ -462,7 +462,23 @@ def extra_sources(paths: Sequence[str]) -> tuple[list[Source], list[str]]:
         fail += check_ledger(path.name, led)
         name = path.name[:-len(".jsonl")] if path.name.endswith(".jsonl") else path.name
         out.append(Source(str(path), name, 0, size, led, extra=True))
-    return out, fail
+    return out, fail + check_plans(paths, out)
+
+
+def check_plans(paths: Sequence[str], sources: Sequence[Source]) -> list[str]:
+    """Outputs next to a ``plan.json`` (gen_corpus plan): one for each of its inputs, made from that very input."""
+    fail = []
+    for folder in sorted({Path(p).resolve().parent for p in paths}):
+        if not (folder / "plan.json").is_file():
+            continue
+        want = {i["sha256"]: i["file"] for i in json.loads((folder / "plan.json").read_text())["inputs"]
+                if i["sha256"] != hashlib.sha256().hexdigest()}                 # more shards than prompts: an empty input
+        for s in sources:
+            if Path(s.path).resolve().parent == folder:
+                if want.pop((s.ledger.get("settings") or {}).get("input_sha256"), None) is None:
+                    fail.append(f"{s.name}: not made from an input of {folder / 'plan.json'}, or a second output of one")
+        fail += [f"{folder}: no output of {name} is given" for name in want.values()]
+    return fail
 
 
 def chunk_ranges(sources: Sequence[Source], limit_bytes: int | None = None) -> list[tuple]:
@@ -805,26 +821,32 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
     if cfg.heldout_ids is not None:
         held_sids = set(cfg.heldout_ids) & set(sids.tolist())
         quota = {"rule": "--heldout-ids", "listed": len(cfg.heldout_ids), "present": len(held_sids)}
+        if not held_sids:
+            raise SystemExit("REFUSING: no kept row has an id of --heldout-ids")
     else:
         held_sids, quota = choose_heldout(sids, row_cat, cfg.heldout_rows, cfg.seed)
     is_held = np.array([s in held_sids for s in sids], dtype=bool)
     held_idx, pool_idx = np.flatnonzero(is_held), np.flatnonzero(~is_held)
+    if len(held_idx) and not any(n_anchors(rows[i][4], len(rows[i][5])) for i in held_idx):
+        raise SystemExit("REFUSING: every held-out answer is too short to score a drafted block")
+    # Two conversations can start with the same prompt. The held-out one keeps it.
+    held_prompts = {rows[i][5][:rows[i][4]].tobytes() for i in held_idx}
+    unseen = np.array([rows[i][5][:rows[i][4]].tobytes() not in held_prompts for i in pool_idx], dtype=bool)
+    free, shared = pool_idx[unseen], int((~unseen).sum())
+    if not len(free):
+        raise SystemExit(f"REFUSING: no rows are left to train on ({len(held_idx)} went to the held-out split and {shared} "
+                         f"more have one of its prompts): use more prompts or a smaller --heldout-rows")
+    if cfg.train_rows > len(free):
+        raise SystemExit(f"REFUSING: --train-rows {cfg.train_rows}, but only {len(free)} rows are left to train on")
     rng = np.random.default_rng(cfg.seed)
-    if cfg.train_rows and cfg.train_rows < len(pool_idx):
-        train_idx = np.sort(rng.choice(pool_idx, size=cfg.train_rows, replace=False))
+    if cfg.train_rows and cfg.train_rows < len(free):
+        train_idx = np.sort(rng.choice(free, size=cfg.train_rows, replace=False))
         selection = f"uniform sample without replacement of {cfg.train_rows} rows (seed {cfg.seed})"
     else:
         train_idx, selection = pool_idx, "all kept rows outside heldout"
-    # Two conversations can start with the same prompt. The held-out one keeps it. Dropping rows after the shuffle leaves
-    # the order of the others as it was.
     train_idx = train_idx[rng.permutation(len(train_idx))]
+    train_idx = train_idx[np.isin(train_idx, free)]         # after the shuffle: the order of the others stays as it was
     held_idx = held_idx[rng.permutation(len(held_idx))]
-    held_prompts = {rows[i][5][:rows[i][4]].tobytes() for i in held_idx}
-    unseen = np.array([rows[i][5][:rows[i][4]].tobytes() not in held_prompts for i in train_idx], dtype=bool)
-    shared, train_idx = int((~unseen).sum()), train_idx[unseen]
-    if not len(train_idx):
-        raise SystemExit(f"REFUSING: no rows are left to train on ({len(held_idx)} went to the held-out split and {shared} "
-                         f"more have one of its prompts): use more prompts or a smaller --heldout-rows")
     assert not (set(sids[train_idx].tolist()) & set(sids[held_idx].tolist())), "source_id in both splits"
 
     tmp = Path(str(out) + f".partial-{os.getpid()}")

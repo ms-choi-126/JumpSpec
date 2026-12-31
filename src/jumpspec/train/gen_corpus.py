@@ -144,6 +144,8 @@ def plan(prompt_files: Sequence[str], index: dict, out_dir: str, shards: int,
     have_h, have_id = (set(), set()) if only_ids is not None else (set(index["prompt_sha256"]),
                                                                      set(index["source_ids"]))
     out = Path(out_dir)
+    if held := sorted(p.name for p in out.glob("*") if p.name == "plan.json" or p.name.startswith(("in-", "out-"))):
+        raise SystemExit(f"REFUSING: {out} holds an earlier plan ({', '.join(held[:3])}). Give a new folder.")
     out.mkdir(parents=True, exist_ok=True)
     files = [open(out / f"in-{k}.jsonl", "w", encoding="utf-8") for k in range(shards)]
     counts = {"read": 0, "skipped_in_pool_by_hash": 0, "skipped_in_pool_by_id": 0, "skipped_duplicate": 0,
@@ -370,7 +372,8 @@ def generate(args: argparse.Namespace, engine=None) -> int:
             raise SystemExit(f"refusing to resume {out_path}: settings differ in {differs}")
         if int(state.get("requests_total", -1)) != len(requests):
             raise SystemExit("refusing to resume: the request list differs from the ledger's")
-        size, done_bytes = out_path.stat().st_size, int(state["bytes_written"])
+        done_bytes = int(state["bytes_written"])
+        size = out_path.stat().st_size if out_path.exists() else 0        # none yet: stopped right after the ledger
         if size < done_bytes:
             raise SystemExit(f"{out_path} is shorter than the ledger's bytes_written")
         if size > done_bytes:
