@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://ms-choi-126.github.io/JumpSpec/"><img src="docs/assets/readme-hero.png" alt="JumpSpec: reusing target layers for parallel speculative decoding" width="100%"></a>
+  <a href="https://ms-choi-126.github.io/JumpSpec/"><img src="docs/assets/readme-hero.png" alt="JumpSpec: Pushing the Frontier of Speculative Decoding by Reusing the Target Model’s Upper Layers" width="100%"></a>
 </p>
 
 <p align="center">
