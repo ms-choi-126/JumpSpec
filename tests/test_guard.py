@@ -199,3 +199,110 @@ def test_two_ranks_roll_back_together(tmp_path):
         assert "DIVERGED" in str(e), e
     recs = [json.loads(x) for x in (tmp_path / "w/metrics.jsonl").read_text().splitlines()]
     assert recs[-1]["event"] in ("train", "eval", "guard_alarm", "rollback")
+
+
+def _high_from(first):
+    """Guard.see gets a high gradient norm at the ``first`` seen step and the next two (with window = hits = 3: an alarm)."""
+    real, n = G.Guard.see, [0]
+
+    def see(self, loss, gnorm):
+        n[0] += 1
+        return real(self, loss, 1e9 if first <= n[0] < first + 3 else 1.0)
+    return real, see, n
+
+
+def _same_weights(a, b):
+    left, right = a["masters"].state_dict(), b["masters"].state_dict()
+    return all(torch.equal(left[k], right[k]) for k in left)
+
+
+def test_a_stop_adds_no_step_to_go_back_to(tmp_path):
+    """A stop request writes a checkpoint off the schedule: the resume goes back where the whole run did, and once a
+    scheduled checkpoint is there it is removed."""
+    from jumpspec.train import trainer as T
+
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=12, ckpt_every=2, keep_last=9, guard=dict(RULE, window=3, hits=3))
+    real, G.Guard.see, n = _high_from(7)
+    stop, look = tmp_path / "stop", T.stop_request
+
+    def ask(path):                                          # the request comes at step 3
+        if (tmp_path / "b/metrics.jsonl").read_text().count('"event": "train"') == 3:
+            path.touch()
+        return look(path)
+    try:
+        a = run(cfg, str(tmp_path / "a"), stop_after=9)
+        T.stop_request, n[0] = ask, 0
+        run(cfg, str(tmp_path / "b"), stop_file=stop)
+        T.stop_request = look
+        assert (tmp_path / "b/ckpt-00000003" / G.OFF_SCHEDULE).exists()
+        b = run(cfg, str(tmp_path / "b"), resume=True, stop_after=9)
+    finally:
+        G.Guard.see, T.stop_request = real, look
+    recs = [json.loads((tmp_path / d / "guard.json").read_text()) for d in "ab"]
+    assert recs[0] == recs[1] and [r["to_step"] for r in recs[0]["rollbacks"]] == [2]
+    assert _same_weights(a, b) and not (tmp_path / "b/ckpt-00000003").exists()
+
+
+def test_a_run_moved_to_a_new_folder_still_goes_back(tmp_path):
+    """--resume-from into a new OUT: the clean checkpoint is in the old one."""
+    from jumpspec.train.trainer import latest_ckpt
+
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=12, ckpt_every=2, keep_last=9, guard=dict(RULE, window=3, hits=3))
+    real, G.Guard.see, n = _high_from(7)
+    try:
+        a = run(cfg, str(tmp_path / "a"), stop_after=9)
+        n[0] = 0
+        run(cfg, str(tmp_path / "b"), stop_after=8)
+        b = run(cfg, str(tmp_path / "c"), resume_from=latest_ckpt(tmp_path / "b"), stop_after=9)
+    finally:
+        G.Guard.see = real
+    assert json.loads((tmp_path / "c/guard.json").read_text())["rollbacks"][0]["to_step"] == 2
+    assert _same_weights(a, b) and (tmp_path / "b/ckpt-00000008/trainer.pt").exists()
+
+
+def test_a_copied_checkpoint_keeps_the_lower_lr(tmp_path):
+    from jumpspec.train.trainer import latest_ckpt
+
+    _data(tmp_path)
+    rule = dict(RULE, window=1, hits=1, loss_rise=1e9, gnorm_factor=1e9)
+    cfg = tiny_cfg(tmp_path, steps=8, ckpt_every=2, keep_last=9, guard=rule)
+    real, G.Guard.see = _alarm_at({5})
+    try:
+        run(cfg, str(tmp_path / "a"), stop_after=6)
+    finally:
+        G.Guard.see = real
+    ck = latest_ckpt(tmp_path / "a")
+    shutil.copytree(ck, tmp_path / "copy" / ck.name)        # without the guard.json beside it
+    a = run(cfg, str(tmp_path / "x"), resume_from=ck, stop_after=7)
+    b = run(cfg, str(tmp_path / "y"), resume_from=tmp_path / "copy" / ck.name, stop_after=7)
+    assert a["train"]["lr"] == b["train"]["lr"] and _same_weights(a, b)
+
+
+def test_a_resumed_epoch_goes_back_to_the_one_before(tmp_path):
+    """An alarm before the first clean checkpoint of the second epoch, in a run that was resumed inside it."""
+    from jumpspec.train.trainer import epochs_config, latest_ckpt
+
+    _data(tmp_path)
+    cfg = tiny_cfg(tmp_path, steps=6, ckpt_every=2, keep_last=9, guard=dict(RULE, loss_rise=1e9, gnorm_factor=1e9))
+    run(cfg, str(tmp_path / "epoch1"))
+    nxt, src = epochs_config(cfg, 6, epochs=3), latest_ckpt(tmp_path / "epoch1")
+    out = []
+    for name, first, at in (("a", None, 3), ("b", 8, 1), ("moved/b", 8, 1)):
+        kw = {"continue_from": src}
+        if first and not name.startswith("moved"):
+            run(nxt, str(tmp_path / name), stop_after=first, **kw)
+            shutil.copytree(tmp_path / "b", tmp_path / "moved/b")      # the whole run on a new disk
+            shutil.copytree(tmp_path / "epoch1", tmp_path / "moved/epoch1")
+        if first:
+            kw = {"resume": True}
+        if name.startswith("moved"):
+            (tmp_path / "epoch1").rename(tmp_path / "gone")
+        real, G.Guard.see = _alarm_at({at})
+        try:
+            out.append(run(nxt, str(tmp_path / name), stop_after=9, **kw))
+        finally:
+            G.Guard.see = real
+    for x in out[1:]:
+        assert out[0]["train"]["lr"] == x["train"]["lr"] and _same_weights(out[0], x)

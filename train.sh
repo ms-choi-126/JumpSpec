@@ -6,6 +6,7 @@
 #   RUN=<output dir> bash train.sh epoch1                                               # then epoch2_3
 #   RUN=<output dir> bash train.sh epoch2_3
 #   RUN=<output dir> bash train.sh export                                               # RUN/adapter
+#   RUN=<output dir> bash train.sh verify             # hash the corpus again, for example after a copy to a new disk
 #
 # NPROC          GPUs per node (default: all visible ones). The number of GPUs must divide 32.
 # NNODES, NODE_RANK, RDZV_ENDPOINT   more than one node: run the same command on every node, RUN on a shared disk. Rank 0 prints the log.
@@ -15,7 +16,7 @@
 # is none yet.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-usage() { sed -n '2,15p' "$ROOT/train.sh" >&2; exit 2; }
+usage() { sed -n '2,16p' "$ROOT/train.sh" >&2; exit 2; }
 [[ -n "${RUN:-}" && -n "${1:-}" ]] || usage
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" JUMPSPEC_SPEED="${JUMPSPEC_SPEED:-on}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
@@ -49,6 +50,9 @@ case "$1" in
   configs)
     "$PY" -m jumpspec.train.make_configs --target-snapshot "${SNAP:?}" --train-data "${DATA:?}/train" \
       --heldout-data "$DATA/heldout" --out-dir "$RUN/configs" ;;
+  verify)
+    "$PY" -c 'import json, sys; from jumpspec.train.provenance import verify_corpus
+print("the corpus matches its manifest:", verify_corpus(json.load(open(sys.argv[1]))), "shards")' "$RUN/configs/epoch1.json" ;;
   smoke) launch "$RUN/configs/smoke.json" "$RUN/smoke" ;;
   epoch1) launch "$RUN/configs/epoch1.json" "$RUN/epoch1" ;;
   epoch2_3)

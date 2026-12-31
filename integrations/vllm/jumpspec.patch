@@ -354,7 +354,7 @@ index 17d5575..f294b1b 100644
  @pytest.mark.parametrize(
      "use_replayssm,query_lens,activation",
 diff --git a/tests/model_executor/model_loader/test_weight_checksum.py b/tests/model_executor/model_loader/test_weight_checksum.py
-index f83bd5b..853a07e 100644
+index f83bd5b..a7d6830 100644
 --- a/tests/model_executor/model_loader/test_weight_checksum.py
 +++ b/tests/model_executor/model_loader/test_weight_checksum.py
 @@ -16,6 +16,8 @@ from vllm.model_executor.model_loader.weight_checksum import (
@@ -385,7 +385,7 @@ index f83bd5b..853a07e 100644
          )
      )
      worker.model_runner = SimpleNamespace(
-@@ -142,6 +147,12 @@ _RESIDENT = "resident speculative draft model"
+@@ -142,7 +147,14 @@ _RESIDENT = "resident speculative draft model"
          ("draft", False, {"pp_size": 2}, None),
          ("draft", True, {"pp_size": 2}, "pipeline parallelism"),
          ("both", True, {"draft_updates": False}, "supports draft weight updates"),
@@ -396,16 +396,25 @@ index f83bd5b..853a07e 100644
 +            "supports draft weight updates",
 +        ),
          ("draft", True, {"derived": True}, "derived weights"),
++        ("both", False, {"no_parameters": True}, "no parameters of its own"),
      ],
      ids=[
-@@ -153,6 +164,7 @@ _RESIDENT = "resident speculative draft model"
+         "target-always-ok",
+@@ -153,11 +165,13 @@ _RESIDENT = "resident speculative draft model"
          "pp-checksum-ok",
          "pp-reset",
          "no-draft-updates",
 +        "draft-shares-target-weights",
          "derived-weights",
++        "draft-without-parameters",
      ],
  )
+ def test_weight_checker_conflict(model, reset, kwargs, expected):
+-    draft = nn.Linear(1, 1)
++    draft = nn.Identity() if kwargs.pop("no_parameters", False) else nn.Linear(1, 1)
+     if kwargs.pop("derived", False):
+         draft.refresh_derived_weights = lambda: None
+     worker = _make_worker(nn.Linear(1, 1), draft, **kwargs)
 diff --git a/tests/v1/attention/test_gdn_read_only_spec.py b/tests/v1/attention/test_gdn_read_only_spec.py
 new file mode 100644
 index 0000000..89191e8
@@ -1292,10 +1301,10 @@ index 0000000..e6fbf68
 +    return _norm(refined[None])[0]
 diff --git a/tests/v1/spec_decode/test_jumpspec_model.py b/tests/v1/spec_decode/test_jumpspec_model.py
 new file mode 100644
-index 0000000..c3b5316
+index 0000000..133b79c
 --- /dev/null
 +++ b/tests/v1/spec_decode/test_jumpspec_model.py
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,380 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""The JumpSpec draft pass around the target's layers, on small stand-in layers."""
@@ -1434,7 +1443,7 @@ index 0000000..c3b5316
 +        build_draft_layer(layer, 0, _adapter({0: "gdn"}))
 +
 +
-+def test_start_rows_are_summed_before_the_only_cast():
++def test_start_rows_use_the_dtype_and_order_of_the_training():
 +    target = _target(["gdn", "gated", "gdn"]).to(torch.bfloat16)
 +    adapter = _adapter({1: "gated", 2: "gdn"})
 +    model = JumpSpecDraftModel(target, adapter, 3)
@@ -1444,14 +1453,13 @@ index 0000000..c3b5316
 +
 +    rows = model.start_rows(h, bonus_ids)
 +
-+    embeds = target.model.embed_tokens(bonus_ids).float()
-+    bonus = embeds @ adapter.bonus.a.T @ adapter.bonus.b.T
-+    expected = [
-+        h[request].float() + adapter.slot_embed[slot] + bonus[request]
-+        for request in range(2)
-+        for slot in range(3)
-+    ]
-+    torch.testing.assert_close(rows, torch.stack(expected).to(torch.bfloat16))
++    a, b, slots = (
++        t.to(torch.bfloat16)
++        for t in (adapter.bonus.a, adapter.bonus.b, adapter.slot_embed)
++    )
++    bonus = F.linear(F.linear(target.model.embed_tokens(bonus_ids), a), b)
++    expected = h[:, None] + slots[:3] + bonus[:, None]
++    assert torch.equal(rows, expected.flatten(0, 1))
 +    # The layers' norms update the residual in place.
 +    rows.zero_()
 +    assert torch.equal(h, before)
@@ -1677,6 +1685,44 @@ index 0000000..c3b5316
 +        bonus=LoRAFactors(a=torch.randn(RANK, HIDDEN), b=torch.randn(HIDDEN, RANK)),
 +        head={},
 +    )
+diff --git a/tests/v1/streaming_input/test_async_llm_streaming.py b/tests/v1/streaming_input/test_async_llm_streaming.py
+index 258ed45..da0a6d4 100644
+--- a/tests/v1/streaming_input/test_async_llm_streaming.py
++++ b/tests/v1/streaming_input/test_async_llm_streaming.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import asyncio
++import contextlib
+ from collections.abc import AsyncGenerator
+ from unittest import mock
+ from unittest.mock import AsyncMock, MagicMock
+@@ -128,6 +129,25 @@ def test_resumable_requests_rejected_for_non_decoder_models(
+         AsyncLLM._validate_resumable_request(llm)
+ 
+ 
++@pytest.mark.parametrize("method,is_hybrid", [("jumpspec", True), ("mtp", True)])
++def test_resumable_requests_rejected_before_any_chunk_is_sent(
++    method: str, is_hybrid: bool
++):
++    llm = MagicMock()
++    llm.vllm_config.is_mm_encoder_only = False
++    llm.model_config.is_diffusion = False
++    llm.vllm_config.speculative_config.method = method
++    llm.vllm_config.model_config.is_hybrid = is_hybrid
++    rejected = (
++        pytest.raises(VLLMValidationError, match="Input streaming is not supported")
++        if method == "jumpspec"
++        else contextlib.nullcontext()
++    )
++
++    with rejected:
++        AsyncLLM._validate_resumable_request(llm)
++
++
+ @pytest.mark.asyncio
+ async def test_generate_with_async_generator():
+     """Test generate with an async input generator.
 diff --git a/tests/v1/worker/test_mixed_warmup_gate.py b/tests/v1/worker/test_mixed_warmup_gate.py
 index d893ef4..20b2437 100644
 --- a/tests/v1/worker/test_mixed_warmup_gate.py
@@ -1997,29 +2043,84 @@ index 85a442a..c9a80fa 100644
                      if num_new_tokens == 0:
                          # The request cannot be scheduled. Release any encoder
                          # cache hits pinned before num_new_tokens dropped to 0,
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index 052b3b9..896602b 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -80,6 +80,7 @@ from vllm.v1.engine.output_processor import (
+     StreamingInputOutputCollector,
+ )
+ from vllm.v1.engine.parallel_sampling import ParentRequest
++from vllm.v1.engine.utils import validate_input_streaming
+ from vllm.v1.executor import Executor
+ from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
+ from vllm.v1.kv_hints import KvHintsEnvelope
+@@ -753,6 +754,9 @@ class AsyncLLM(EngineClient):
+                 "Resumable requests are not supported for encoder-only or "
+                 "diffusion models."
+             )
++        # Before any chunk is sent: the engine would still run the closing request
++        # of a stream whose chunks it refused.
++        validate_input_streaming(self.vllm_config)
+ 
+     @staticmethod
+     def _validate_streaming_input_sampling_params(
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index c7c531a..f216db7 100644
+index c7c531a..08d7a2e 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -1318,6 +1318,18 @@ class EngineCore:
+@@ -112,6 +112,7 @@ from vllm.v1.engine.utils import (
+     EngineZmqAddresses,
+     SignalCallback,
+     get_physical_gpu_ids_for_local_dp_rank,
++    validate_input_streaming,
+ )
+ from vllm.v1.executor import Executor
+ from vllm.v1.fault_tolerance.engine_core_sentinel import (
+@@ -1318,6 +1319,9 @@ class EngineCore:
              )
  
          # The sender cache has already been updated, even for rejected requests.
 +        if request.resumable:
-+            spec_config = self.vllm_config.speculative_config
-+            if (
-+                spec_config is not None
-+                and spec_config.method == "jumpspec"
-+                and self.vllm_config.model_config.is_hybrid
-+            ):
-+                # The next chunk would read the recurrent state of an earlier token.
-+                raise VLLMValidationError(
-+                    "Input streaming is not supported with JumpSpec on hybrid models."
-+                )
++            validate_input_streaming(self.vllm_config)
 +
          if (pooling_params := request.pooling_params) is not None:
              supported_pooling_tasks = [
                  task for task in self.get_supported_tasks() if task in POOLING_TASKS
+diff --git a/vllm/v1/engine/utils.py b/vllm/v1/engine/utils.py
+index 93e30ff..6f22274 100644
+--- a/vllm/v1/engine/utils.py
++++ b/vllm/v1/engine/utils.py
+@@ -18,6 +18,7 @@ import zmq
+ 
+ from vllm import envs
+ from vllm.config import CacheConfig, ParallelConfig, VllmConfig
++from vllm.exceptions import VLLMValidationError
+ from vllm.logger import init_logger
+ from vllm.platforms import current_platform
+ from vllm.ray.ray_env import get_env_vars_to_copy
+@@ -40,6 +41,21 @@ if TYPE_CHECKING:
+ 
+ logger = init_logger(__name__)
+ 
++
++def validate_input_streaming(vllm_config: VllmConfig) -> None:
++    """Refuse a request whose prompt arrives in chunks where it cannot be served."""
++    spec_config = vllm_config.speculative_config
++    if (
++        spec_config is not None
++        and spec_config.method == "jumpspec"
++        and vllm_config.model_config.is_hybrid
++    ):
++        # The next chunk would read the recurrent state of an earlier token.
++        raise VLLMValidationError(
++            "Input streaming is not supported with JumpSpec on hybrid models."
++        )
++
++
+ STARTUP_POLL_PERIOD_MS = 10000
+ ROCM_ENGINE_PROCESS_SHUTDOWN_TIMEOUT_S = 15.0
+ 
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/__init__.py
 new file mode 100644
 index 0000000..e69de29
@@ -2466,10 +2567,10 @@ index 0000000..17bea76
 +        return [self.adapter_config.draft_start_layer]
 diff --git a/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py b/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py
 new file mode 100644
-index 0000000..113dd1d
+index 0000000..10ea0ac
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/draft_model.py
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,134 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""The JumpSpec draft pass: the target's final layers, started from its own state."""
@@ -2552,7 +2653,10 @@ index 0000000..113dd1d
 +            "lm_head",
 +            getattr(target, "language_model", target).lm_head,
 +        )
-+        like = {"device": decoder.norm.weight.device, "dtype": torch.float32}
++        like = {
++            "device": decoder.norm.weight.device,
++            "dtype": decoder.norm.weight.dtype,
++        }
 +        self.slot_embed = adapter.slot_embed[:num_draft_tokens].to(**like)
 +        self.bonus_lora_a = adapter.bonus.a.to(**like)
 +        self.bonus_lora_b = adapter.bonus.b.to(**like)
@@ -2563,11 +2667,11 @@ index 0000000..113dd1d
 +        h: [requests, H], the target's residual there at the last accepted token
 +        bonus_ids: [requests], the token sampled after it
 +        """
-+        embeds = self.embed_tokens(bonus_ids).to(torch.float32)
++        # The dtype and the order of the sums are those of the training.
++        embeds = self.embed_tokens(bonus_ids)
 +        bonus = F.linear(F.linear(embeds, self.bonus_lora_a), self.bonus_lora_b)
-+        rows = h.to(torch.float32)[:, None] + self.slot_embed + bonus[:, None]
 +        # A new tensor on every pass: the layers' norms update the residual in place.
-+        return rows.flatten(0, 1).to(h.dtype)
++        return (h[:, None] + self.slot_embed + bonus[:, None]).flatten(0, 1)
 +
 +    def forward(
 +        self, positions: torch.Tensor, h: torch.Tensor, bonus_ids: torch.Tensor
@@ -3552,3 +3656,25 @@ index 4715c94..e85e554 100644
  
          self.weight_transfer_engine.set_weight_update_target(
              draft_model, speculative_config.draft_model_config
+diff --git a/vllm/v1/worker/weight_checker.py b/vllm/v1/worker/weight_checker.py
+index 4ad5e33..8e9d495 100644
+--- a/vllm/v1/worker/weight_checker.py
++++ b/vllm/v1/worker/weight_checker.py
+@@ -25,6 +25,9 @@ def weight_checker_conflict(
+         return None
+     if not worker.has_resident_draft_config():
+         return "Weight checker requires a resident speculative draft model."
++    draft = worker.get_resident_draft_model()
++    if draft is not None and next(draft.parameters(), None) is None:
++        return "The draft model has no parameters of its own to check."
+     if not reset:
+         return None
+     if worker.parallel_config.pipeline_parallel_size > 1:
+@@ -32,7 +35,6 @@ def weight_checker_conflict(
+     if not worker.supports_draft_weight_updates():
+         return "Draft reset requires a backend that supports draft weight updates."
+     # This model-specific hook only runs after target updates.
+-    draft = worker.get_resident_draft_model()
+     if getattr(draft, "refresh_derived_weights", None) is not None:
+         return (
+             "Cannot reset draft weights with model-specific derived weights "

@@ -43,6 +43,7 @@ PROMPTS = [
 # target's own tokens are not the best one when it scores them again.
 TIE = 1.5
 SHARE = 0.01
+ROLE = ("--speculative-algorithm", "--jumpspec-adapter-path", "--model-path", "--model", "--config")
 
 
 class Server:
@@ -51,6 +52,9 @@ class Server:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         self.url, self.log = f"http://127.0.0.1:{port}", Path(args.logs) / f"{name}.log"
+        spec = name == "jumpspec"
+        self.role = {"model_path": args.model, "speculative_algorithm": "JUMPSPEC" if spec else None,
+                     "jumpspec_adapter_path": args.adapter if spec else None}
         command = [sys.executable, "-m", "sglang.launch_server", "--model-path", args.model, "--host", "127.0.0.1",
                    "--port", str(port), "--dtype", "bfloat16", "--max-running-requests", "8", *extra, *args.server_args]
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpu)
@@ -59,7 +63,9 @@ class Server:
 
     def __enter__(self):
         try:
-            return self.wait()
+            self.wait()
+            self.check_role()
+            return self
         except BaseException:                    # also Ctrl-C: never leave a server behind
             self.__exit__()
             raise
@@ -71,11 +77,18 @@ class Server:
                 raise SystemExit(f"FAIL  the server stopped while starting. Last lines of {self.log}:\n" + self.tail())
             try:
                 urllib.request.urlopen(self.url + "/health_generate", timeout=30).read()
-                return self
+                return
             except (urllib.error.URLError, OSError):
                 if time.time() > end:
                     raise SystemExit(f"FAIL  the server did not start in 30 minutes. See {self.log}") from None
                 time.sleep(3)
+
+    def check_role(self):
+        """What the running server says it is: a comparison of JumpSpec with itself would always pass."""
+        info = json.loads(urllib.request.urlopen(self.url + "/server_info", timeout=60).read())
+        for name, want in self.role.items():
+            if info[name] != want:
+                raise SystemExit(f"FAIL  the server runs with {name} {info[name]!r}, not {want!r}. See {self.log}")
 
     def __exit__(self, *_):
         for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
@@ -146,6 +159,8 @@ def unfinished(answer, stops, spec=False):
         return f"finish reason {reason.get('type')}"
     if any(t in stops for t in ids[:-1]):
         return "went on after a stop token"
+    if not spec and answer["meta"].get("spec_verify_ct", 0):
+        return "the target alone used a drafter"
     return "the drafter never ran" if spec and len(ids) > 1 and drafted(answer) < 1 else ""
 
 
@@ -175,6 +190,8 @@ def main():
     ap.add_argument("--logs", default="", help="folder for the server logs (default: a new temporary folder)")
     ap.add_argument("server_args", nargs="*", help="after --: more arguments for both servers")
     args = ap.parse_args()
+    if role := [a for a in args.server_args if a.split("=")[0] in ROLE]:
+        ap.error(f"{', '.join(role)} would change what is compared. Use --adapter and --model.")
     args.logs = args.logs or tempfile.mkdtemp(prefix="jumpspec-check-")
     os.makedirs(args.logs, exist_ok=True)
 
@@ -201,7 +218,7 @@ def main():
         for kind in ("one", "batch"):
             text, ok, gap = judge(js[kind][i], ar[kind][i], gaps["js", kind][i], stops)
             texts.append(text)
-            same += text == "same"
+            same += js[kind][i]["ids"] == ar[kind][i]["ids"]
             bad += not ok
             worst = max(worst, gap)
         rounds = b["meta"].get("spec_verify_ct", 0)

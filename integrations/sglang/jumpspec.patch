@@ -18,7 +18,7 @@ index 8aa66d71..1041d5bb 100644
          <tr>
        <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-clover-accept-rule`</td>
 diff --git a/docs/docs/advanced_features/speculative_decoding.mdx b/docs/docs/advanced_features/speculative_decoding.mdx
-index cbedb966..eab4e798 100644
+index cbedb966..ea91f2be 100644
 --- a/docs/docs/advanced_features/speculative_decoding.mdx
 +++ b/docs/docs/advanced_features/speculative_decoding.mdx
 @@ -17,6 +17,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
@@ -77,7 +77,7 @@ index cbedb966..eab4e798 100644
 +### Key requirements and limitations
 +
 +- Use an adapter trained for the exact target checkpoint. The server refuses an adapter whose stored token codes do not match the target's LM head. Supported architectures are `Qwen3ForCausalLM` and `Qwen3_5ForConditionalGeneration`, unquantized in bfloat16.
-+- JumpSpec requires CUDA and tensor and pipeline parallel sizes of 1. DP attention, PD disaggregation, LoRA serving, ReplaySSM, and returned hidden states are not supported.
++- JumpSpec requires CUDA and tensor and pipeline parallel sizes of 1. DP attention, PD disaggregation, LoRA serving, ReplaySSM, returned hidden states, `--model-impl transformers`, and the `torch_native` attention backend are not supported.
 +- Prefill runs without a CUDA graph, and mixed chunked prefill is disabled.
 +- `min_p` is not supported, as with the other speculative algorithms.
 +
@@ -164,7 +164,7 @@ index 3b6fe9d3..74f72f25 100644
  
  # Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
 diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
-index 02719218..6b3b45aa 100644
+index 02719218..63dd8b36 100644
 --- a/python/sglang/srt/managers/req.py
 +++ b/python/sglang/srt/managers/req.py
 @@ -1366,9 +1366,16 @@ class Req(ReqDllmMixin):
@@ -174,8 +174,8 @@ index 02719218..6b3b45aa 100644
 -        return max(
 -            self.sampling_params.stop_str_max_len + 1,
 -            self.sampling_params.stop_regex_max_len + 1,
-+        # In context a stop string can start inside a token and span more tokens
-+        # than its own encoding, at most one per UTF-8 byte.
++        # In context a stop can start inside a token and span more tokens than its
++        # own encoding, at most one per UTF-8 byte (4 per character).
 +        stop_bytes = max(
 +            (len(s.encode("utf-8")) for s in self.sampling_params.stop_strs),
 +            default=0,
@@ -183,11 +183,21 @@ index 02719218..6b3b45aa 100644
 +        return 1 + max(
 +            stop_bytes,
 +            self.sampling_params.stop_str_max_len,
-+            self.sampling_params.stop_regex_max_len,
++            4 * self.sampling_params.stop_regex_max_len,
          )
  
      def _stop_window_tail_len(
-@@ -1612,6 +1619,9 @@ class Req(ReqDllmMixin):
+@@ -1496,7 +1503,8 @@ class Req(ReqDllmMixin):
+         if not self.sampling_params.stop_strs:
+             return False
+ 
+-        tail_str = self.tail_str()
++        # The first bytes of an unfinished character decode to U+FFFD.
++        tail_str = self.tail_str().rstrip("\ufffd")
+ 
+         # Early return if tail_str is empty
+         if not tail_str:
+@@ -1612,6 +1620,9 @@ class Req(ReqDllmMixin):
              if not tail_str:
                  return False
  
@@ -197,7 +207,7 @@ index 02719218..6b3b45aa 100644
              # Check stop strings
              if len(self.sampling_params.stop_strs) > 0:
                  for stop_str in self.sampling_params.stop_strs:
-@@ -1621,11 +1631,13 @@ class Req(ReqDllmMixin):
+@@ -1621,11 +1632,13 @@ class Req(ReqDllmMixin):
                          )
                          if match is not None:
                              finished_len, _, suffix_len = match
@@ -216,7 +226,7 @@ index 02719218..6b3b45aa 100644
  
              # Check stop regex
              if len(self.sampling_params.stop_regex_strs) > 0:
-@@ -1670,13 +1682,19 @@ class Req(ReqDllmMixin):
+@@ -1670,13 +1683,19 @@ class Req(ReqDllmMixin):
                          match = None
                      if match is not None:
                          finished_len, matched_text, suffix_len = match
@@ -243,7 +253,7 @@ index 02719218..6b3b45aa 100644
  
          return False
  
-@@ -1747,10 +1765,16 @@ class Req(ReqDllmMixin):
+@@ -1747,10 +1766,16 @@ class Req(ReqDllmMixin):
              self._cap_finished_len_at_max_new_tokens()
              return
  
@@ -451,10 +461,10 @@ index 00000000..04b61873
 +    )
 diff --git a/python/sglang/srt/speculative/jumpspec_config.py b/python/sglang/srt/speculative/jumpspec_config.py
 new file mode 100644
-index 00000000..a653b9ff
+index 00000000..77304aad
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_config.py
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,139 @@
 +"""Launch-time configuration of JumpSpec speculative decoding."""
 +
 +from __future__ import annotations
@@ -569,6 +579,13 @@ index 00000000..a653b9ff
 +            cfg.speculative_accept_threshold_acc,
 +        )
 +        != (1.0, 1.0),
++        f"--model-impl {cfg.model_impl}": cfg.model_impl not in ("auto", "sglang"),
++        "the torch_native attention backend": "torch_native"
++        in (
++            cfg.attention_backend,
++            cfg.prefill_attention_backend,
++            cfg.decode_attention_backend,
++        ),
 +        "a quantized target": model_config.quantization is not None,
 +        f"{model_config.dtype} (only bfloat16)": model_config.dtype != torch.bfloat16,
 +        "tensor or pipeline parallelism": (cfg.tp_size, cfg.pp_size) != (1, 1),

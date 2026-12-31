@@ -604,7 +604,8 @@ def latest_ckpt(out: Path) -> Path | None:
 
 def save_checkpoint(out: Path, step: int, model: JumpSpec, masters: Masters, opt, data_rng, cfg: dict, device,
                     drv_state: dict, drv_state_hc: dict | None, corpus_sha256: str | None = None,
-                    run_record: dict | None = None, layout: dict | None = None, guard: dict | None = None) -> Path:
+                    run_record: dict | None = None, layout: dict | None = None, guard: dict | None = None,
+                    off_schedule: bool = False) -> Path:
     """``layout``: the world size and batch plan of the run that writes it (information: any world size that splits
     the global batch resumes it)."""
     d = out / f"ckpt-{step:08d}"
@@ -623,6 +624,8 @@ def save_checkpoint(out: Path, step: int, model: JumpSpec, masters: Masters, opt
                 "drv_norm": drv_state, "drv_norm_hc": drv_state_hc, "corpus_sha256": corpus_sha256,
                 **({"layout": layout} if layout is not None else {}),
                 **({"guard": guard} if guard is not None else {})}, tmp / "trainer.pt")
+    if off_schedule:
+        (tmp / GUARD.OFF_SCHEDULE).touch()
     for f in [tmp / "adapters.pt", tmp / "trainer.pt"] + ([tmp / "world.json"] if layout is not None else []) + [tmp]:
         _fsync(f)
     tmp.rename(d)
@@ -647,13 +650,15 @@ def _fsync(path: Path) -> None:
 
 
 def prune_checkpoints(out: Path, cfg: dict) -> list[str]:
-    """Keep the newest ``keep_last`` checkpoints plus every ``checkpoint_steps`` one (epoch ends: never deleted)."""
+    """Keep the newest ``keep_last`` checkpoints plus every ``checkpoint_steps`` one (epoch ends: never deleted). One that
+    only a stop wrote does not count, and goes once the run has saved a later one."""
     keep = int(cfg["keep_last"])
     if keep <= 0:
         return []
     protected = {f"ckpt-{s:08d}" for s in cfg["checkpoint_steps"]}
     done = sorted(p for p in out.glob("ckpt-*") if not p.name.endswith(".tmp") and (p / "trainer.pt").exists())
-    old = [p for p in done if p.name not in protected][:-keep]
+    on = [p for p in done if not (p / GUARD.OFF_SCHEDULE).exists()]
+    old = [p for p in on if p.name not in protected][:-keep] + [p for p in done if p not in on and on and p < on[-1]]
     import shutil
 
     for p in old:
@@ -864,9 +869,13 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         if src is not None:
             start, drv_state, hc_saved, saved_layout, guard_seen = load_trainer_state(
                 Path(src), cfg, masters, opt, data_rng, device, continuing=not resume, corpus_sha256=corpus_sha)
-            # now that this start is accepted: a resume of the next epoch reads only OUT
-            if lead and guard_rec["rollbacks"] and not (out / GUARD.FILE).exists():
-                GUARD.save(out, guard_rec)
+            if guard is not None:                   # now that this start is accepted
+                if guard_seen is not None and not any((d / GUARD.FILE).exists() for d in (out, Path(src).parent)):
+                    guard_rec = guard_seen["record"]        # the checkpoint was copied without its guard.json
+                if Path(src).resolve().parent != out.resolve():
+                    guard_rec["start"] = GUARD.start_of(src, out, next_epoch=not resume)
+                if lead:                            # a resume reads only OUT
+                    GUARD.save(out, guard_rec)
         elif lead:
             if prior_run:
                 if any(out.glob("*ckpt-*[0-9]")):
@@ -880,8 +889,9 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                 "usable_rows": len(order), "steps_per_epoch": len(order) // S, "trainable_tensors": len(masters.names),
                 "trainable_parameters": int(sum(m.numel() for m in masters.tensors)),
                 "corpus_manifest_sha256": corpus_sha, "run": run_rec}, indent=1))
-    if guard is not None and resume and guard_seen is not None:
-        guard.restore(guard_seen)
+    if guard is not None:
+        if resume and guard_seen is not None:
+            guard.restore(guard_seen)
         back = guard_rec["rollbacks"][-1] if guard_rec["rollbacks"] else {}
         if back.get("to_step") == start and "best" in back:      # stopped right after a rollback to this checkpoint
             guard.restore({"best": back["best"], "loss": [], "gnorm": []})
@@ -991,8 +1001,7 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
         alarm = guard.see(float(DRV.summarize(stats)["loss"]), grad_norm) if guard is not None else None
         if alarm is not None:                       # before the optimizer step: this batch changes nothing
             start, drv_state, drv_state_hc = roll_back(
-                alarm, step, out, Path(src) if src is not None and not resume else None, cfg, masters, opt, data_rng,
-                device, on, lead, log, guard, guard_rec, drv_state_hc, corpus_sha)
+                alarm, step, out, cfg, masters, opt, data_rng, device, on, lead, log, guard, guard_rec, drv_state_hc, corpus_sha)
             segments[-1]["to_step"] = min(segments[-1]["to_step"], start)
             segments.append(dict(segments[-1], from_step=start + 1, to_step=start))
             step, t_start = start, time.time()
@@ -1028,7 +1037,8 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                   f"{mem} eta {(time.time() - t_start) / (step - start) * (cfg['steps'] - step) / 3600:.1f} h",
                   flush=True)
         milestone = step in cfg["checkpoint_steps"]
-        saved = cfg["save_checkpoints"] and (step % cfg["ckpt_every"] == 0 or milestone or step == last)
+        scheduled = step % cfg["ckpt_every"] == 0 or milestone or step == cfg["steps"]
+        saved = cfg["save_checkpoints"] and (scheduled or step == last)
         if saved:                                   # before the eval: a crash in the eval loses no step
             check_replicas(masters, data_rng, on, device, step)
             segments[-1]["to_step"] = step
@@ -1037,7 +1047,7 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                 try:
                     save_checkpoint(out, step, model, masters, opt, data_rng, cfg, device, drv_state,
                                     drv_state_hc if cfg["hc_forks"] else None, corpus_sha, run_rec, layout,
-                                    guard.state() if guard is not None else None)
+                                    guard.state(guard_rec) if guard is not None else None, not scheduled)
                     gone = prune_checkpoints(out, cfg)
                     if gone:
                         log.write({"event": "pruned", "step": step, "removed": gone})
@@ -1061,7 +1071,7 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
                         if not saved and cfg["save_checkpoints"]:
                             save_checkpoint(out, step, model, masters, opt, data_rng, cfg, device, drv_state,
                                             drv_state_hc if cfg["hc_forks"] else None, corpus_sha, run_rec, layout,
-                                            guard.state() if guard is not None else None)
+                                            guard.state(guard_rec) if guard is not None else None, True)
                         try:                 # removed after it was read: still a stop request
                             Path(stop_file).rename(Path(f"{stop_file}.done-{step:08d}"))
                         except FileNotFoundError:
@@ -1088,19 +1098,15 @@ def train(cfg: dict, out: Path, *, resume: bool = False, continue_from: Path | N
             "stopped": None}
 
 
-def roll_back(alarm: str, step: int, out: Path, before: Path | None, cfg: dict, masters: Masters, opt, data_rng, device,
+def roll_back(alarm: str, step: int, out: Path, cfg: dict, masters: Masters, opt, data_rng, device,
               on: bool, lead: bool, log, guard, rec: dict, drv_state_hc, corpus_sha) -> tuple:
     """The guard's alarm at ``step``: every rank reloads the same clean checkpoint and lowers the lr (jumpspec.train.guard).
-    ``before``: the last epoch's checkpoint, for an epoch that has none of its own yet. Returns (step, normalisers)."""
+    Returns (step, normalisers)."""
     rule = guard.rule
     log.write({"event": "guard_alarm", "step": step, "reason": alarm, "lr_scale": rec["lr_scale"]})
     if lead:
         print(f"GUARD step {step}: {alarm}", flush=True)
-    ck = GUARD.clean_ckpt(out, step, rule["window"])
-    if ck is None and rec["rollbacks"]:              # soon after a rollback, nothing older: the same checkpoint again
-        ck = GUARD.clean_ckpt(out, rec["rollbacks"][-1]["to_step"], 0)
-    own = ck is not None
-    ck = ck if own else before
+    ck, own = GUARD.clean_ckpt(out, step, rule["window"], rec)
     if not same_on_all_ranks(str(ck), on, device):
         raise RuntimeError(f"step {step}: the ranks see different checkpoints in {out}")
     if len(rec["rollbacks"]) >= rule["max_rollbacks"]:

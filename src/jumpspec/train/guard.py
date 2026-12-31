@@ -8,10 +8,12 @@ An alarm is one of (every rank sees the same all-reduced numbers, so every rank 
     ``hits`` of the last ``window`` steps with a gradient norm (before the clip) above ``gnorm_factor`` x grad_clip.
 
 On an alarm the trainer reloads the newest checkpoint at least 2 x ``window`` steps old (soon after a rollback, with
-nothing older: the same one again) with its weights, optimizer, data RNG and normalisers, multiplies every later lr by ``lr_factor`` and repeats the same steps of data. ``OUT/guard.json`` keeps the
-factor and the list of rollbacks (a resume and the next epoch read it), and each checkpoint keeps what the guard had
-seen, so a resumed run raises the same alarms as one that was never stopped. After ``max_rollbacks``, or with no checkpoint to
-go back to, the run ends with an error.
+nothing older: the same one again) with its weights, optimizer, data RNG and normalisers, multiplies every later lr by
+``lr_factor`` and repeats the same steps of data. ``OUT/guard.json`` keeps the factor, the list of rollbacks and the
+checkpoint OUT was started from (a resume and the next epoch read it). Each checkpoint keeps a copy, and what the guard
+had seen. A run goes back only to checkpoints of its schedule, not to one that a stop request wrote. So a run that was
+stopped and resumed goes back to the same step as one that was never stopped.
+After ``max_rollbacks``, or with no checkpoint to go back to, the run ends with an error.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from pathlib import Path
 
 DEFAULT = {"window": 10, "loss_rise": 1.0, "gnorm_factor": 5.0, "hits": 3, "lr_factor": 0.7, "max_rollbacks": 3}
 FILE = "guard.json"
+OFF_SCHEDULE = "off_schedule"      # in a checkpoint that only a stop wrote: a run that is never stopped has none there
 
 
 def check(rule) -> dict | None:
@@ -51,8 +54,8 @@ class Guard:
         """Forget the last window (after a rollback), not the lowest median."""
         self.loss, self.gnorm = deque(maxlen=self.rule["window"]), deque(maxlen=self.rule["window"])
 
-    def state(self) -> dict:
-        return {"best": self.best, "loss": list(self.loss), "gnorm": list(self.gnorm)}
+    def state(self, rec: dict) -> dict:
+        return {"best": self.best, "loss": list(self.loss), "gnorm": list(self.gnorm), "record": rec}
 
     def restore(self, state: dict) -> None:
         self.best = state["best"]
@@ -91,11 +94,42 @@ def save(out: Path, rec: dict) -> None:
     os.replace(tmp, Path(out) / FILE)
 
 
-def clean_ckpt(out: Path, step: int, window: int) -> Path | None:
-    """The newest complete checkpoint of OUT at least 2 x window steps before the alarm at ``step``."""
-    done = [p for p in sorted(Path(out).glob("ckpt-*"))
-            if p.name[5:].isdigit() and (p / "trainer.pt").exists() and int(p.name[5:]) <= step - 2 * window]
+def newest(out: Path, limit: int) -> Path | None:
+    """The newest complete scheduled checkpoint of OUT that is not later than step ``limit``."""
+    done = [p for p in sorted(Path(out).glob("ckpt-*")) if p.name[5:].isdigit() and (p / "trainer.pt").exists()
+            and int(p.name[5:]) <= limit and not (p / OFF_SCHEDULE).exists()]
     return done[-1] if done else None
+
+
+def start_of(src: Path, out: Path, next_epoch: bool) -> dict:
+    """The record of the checkpoint in another folder that OUT was started from."""
+    src, out = Path(src).resolve(), Path(out).resolve()
+    return {"ckpt": str(src), "from_out": os.path.relpath(src, out), "next_epoch": next_epoch}
+
+
+def _source(out: Path, start: dict) -> Path:
+    """Where that checkpoint is now: a run copied as a whole has it at the same place relative to OUT."""
+    near = Path(os.path.normpath(Path(out).resolve() / start["from_out"]))
+    return near if near.exists() else Path(start["ckpt"])
+
+
+def clean_ckpt(out: Path, step: int, window: int, rec: dict) -> tuple[Path | None, bool]:
+    """(the checkpoint to go back to after an alarm at ``step``, is it one of this epoch). It is at least 2 x ``window``
+    steps old. Soon after a rollback, with nothing older, it is the same one again. A run that was moved to a new OUT
+    also looks where it came from, and an epoch with no such checkpoint goes back to the end of the one before."""
+    limits, before = [step - 2 * window] + [r["to_step"] for r in rec["rollbacks"][-1:]], None
+    for limit in limits:
+        d, start = Path(out), rec.get("start")
+        while True:
+            if (ck := newest(d, limit)) is not None:
+                return ck, True
+            if start is None or start["next_epoch"]:
+                before = _source(d, start) if start is not None else None
+                break
+            src = _source(d, start)
+            d, limit = src.parent, min(limit, int(src.name[5:]))
+            start = json.loads((d / FILE).read_text()).get("start") if (d / FILE).exists() else None
+    return before, False
 
 
 def set_aside(out: Path, after: int) -> list[str]:
