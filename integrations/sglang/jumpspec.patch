@@ -869,12 +869,10 @@ new file mode 100644
 index 00000000..424bcbb3
 --- /dev/null
 +++ b/python/sglang/srt/speculative/jumpspec_head.py
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,200 @@
 +# Copyright 2026 SGLang Team
 +# Licensed under the Apache License, Version 2.0.
-+# The gated transition and its scoring are adapted from
-+# https://github.com/Tencent/DSpine (Apache-2.0)
-+# Copyright (C) 2026 Tencent
++# Portions Copyright (C) 2026 Tencent, Apache License, Version 2.0, modified.
 +"""JumpSpec's refinement head.
 +
 +The draft layers propose all slots in parallel, so a slot does not know which token

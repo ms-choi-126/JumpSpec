@@ -1,7 +1,6 @@
 """The refinement head: it rescores the top candidates of each drafted slot given the token before it.
 
-Adapted from DSpine's refinement head in SpecForge (``specforge/modeling/draft/dspine.py``).
-Copyright (c) 2025 sgl-project, MIT License, see ``THIRD_PARTY_NOTICES.md``.
+Portions Copyright (c) 2025 sgl-project, MIT License, see ``THIRD_PARTY_NOTICES.md``.
 
 For the final-layer state h of a slot, with hidden size H and head rank R:
 

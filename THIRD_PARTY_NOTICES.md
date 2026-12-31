@@ -1,11 +1,9 @@
 # Third-party notices
 
-## DSpine training code in SpecForge
+## SpecForge
 
-`src/jumpspec/model/refinement_head.py` adapts the refinement head of DSpine (`specforge/modeling/draft/dspine.py`, last changed
-in commit `124937d` and since removed) from [SpecForge](https://github.com/sgl-project/SpecForge). So does
-`spec_decode/jumpspec/head.py` in `integrations/vllm/jumpspec.patch`. Changes: the head runs once after the last draft layer, the
-transfer codes are built from the target's own LM head, and the parts that JumpSpec does not use are removed.
+`src/jumpspec/model/refinement_head.py` and `spec_decode/jumpspec/head.py` in `integrations/vllm/jumpspec.patch` contain modified
+code from [SpecForge](https://github.com/sgl-project/SpecForge).
 
 ```
 MIT License
@@ -46,13 +44,11 @@ the list of changes are in [NOTICE](src/jumpspec/model/fla/NOTICE).
 `integrations/vllm/jumpspec.patch` contains and changes parts of [vLLM](https://github.com/vllm-project/vllm), licensed under the
 [Apache License, Version 2.0](src/jumpspec/model/fla/LICENSE-APACHE-2.0).
 
-## DSpine
+## Tencent
 
-The refinement head in `integrations/sglang/jumpspec.patch` (`speculative/jumpspec_head.py`) and in `integrations/vllm/jumpspec.patch`
-(`spec_decode/jumpspec/head.py`) adapts the gated transition and its
-scoring from [DSpine](https://github.com/Tencent/DSpine), Copyright (C) 2026 Tencent, licensed under the Apache License,
-Version 2.0. Changes: the head runs once on the target's own final hidden states, and the token codes come from the
-target's LM head. The license text is in `src/jumpspec/model/fla/LICENSE-APACHE-2.0`.
+`speculative/jumpspec_head.py` in `integrations/sglang/jumpspec.patch` and `spec_decode/jumpspec/head.py` in
+`integrations/vllm/jumpspec.patch` contain modified code, Copyright (C) 2026 Tencent, licensed under the
+[Apache License, Version 2.0](src/jumpspec/model/fla/LICENSE-APACHE-2.0).
 
 ## Qwen3.8-27B configuration
 

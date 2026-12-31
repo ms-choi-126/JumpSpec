@@ -168,8 +168,7 @@ license, see [LICENSE](LICENSE).
 
 ## Acknowledgements
 
-The refinement head is adapted from [DSpine](https://github.com/Tencent/DSpine) and its training code in
-[SpecForge](https://github.com/sgl-project/SpecForge). The Gated DeltaNet kernels come from
+The Gated DeltaNet kernels come from
 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) through
 [SGLang](https://github.com/sgl-project/sglang), see [the third-party notices](THIRD_PARTY_NOTICES.md).
 

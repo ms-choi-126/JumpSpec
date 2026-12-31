@@ -42,13 +42,12 @@ be reviewed before the release. No license is granted.
    - src/jumpspec/model/fla/ contains modified code from flash-linear-attention
      and SGLang. See src/jumpspec/model/fla/NOTICE and
      src/jumpspec/model/fla/LICENSE-APACHE-2.0.
-   - src/jumpspec/model/refinement_head.py adapts the refinement head of DSpine from SpecForge,
-     which is licensed under the MIT License. See THIRD_PARTY_NOTICES.md.
+   - Parts of src/jumpspec/model/refinement_head.py are licensed under the MIT
+     License. See THIRD_PARTY_NOTICES.md.
    - integrations/sglang/jumpspec.patch and integrations/vllm/jumpspec.patch contain and change parts of
      SGLang and vLLM, which are licensed under the Apache License, Version 2.0.
-     Their refinement heads adapt code from DSpine, Copyright (C) 2026 Tencent,
-     under the same license. Those parts stay under that license. See
-     THIRD_PARTY_NOTICES.md.
+     Those parts, and the others listed in THIRD_PARTY_NOTICES.md, stay under
+     their own licenses.
      The license headers in the new JumpSpec files of these patches are written
      for a later submission to those projects. They do not grant rights in the
      Material before that submission.

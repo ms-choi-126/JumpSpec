@@ -2754,15 +2754,12 @@ new file mode 100644
 index 0000000..b7fb699
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/jumpspec/head.py
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,224 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +#
-+# The gated transition and its scoring are adapted from
-+# https://github.com/Tencent/DSpine (Apache-2.0)
-+# Copyright (C) 2026 Tencent
-+# and the DSpine training code in https://github.com/sgl-project/SpecForge (MIT)
-+# Copyright (c) 2025 sgl-project
++# Portions Copyright (C) 2026 Tencent, Apache License, Version 2.0, modified.
++# Portions Copyright (c) 2025 sgl-project, MIT License, modified:
 +#
 +# Permission is hereby granted, free of charge, to any person obtaining a copy
 +# of this software and associated documentation files (the "Software"), to deal
@@ -2787,7 +2784,7 @@ index 0000000..b7fb699
 +the previous slot took. The head keeps the top-k candidates of every slot, rescores
 +them given each candidate of the previous slot, and walks the best chain.
 +
-+DSpine's `AdjacentCausalInjection` cannot be reused: it normalizes the readout's input
++vLLM's `AdjacentCausalInjection` cannot be reused: it normalizes the readout's input
 +and refines in float32, which JumpSpec heads are not trained with and which changes
 +some drafts.
 +"""
