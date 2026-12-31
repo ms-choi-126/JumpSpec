@@ -35,7 +35,8 @@ Rules:
 * split by ``source_id`` (whole conversations): ``--heldout-rows`` (2000) rows ordered by
   ``sha256(f"{seed}:{source_id}")``, filling per-category largest-remainder quotas; or exactly the source ids of
   ``--heldout-ids`` that survive here. Seed 20260923. Train rows (optionally a uniform sample of
-  ``--train-rows``) and heldout rows are each permuted by ``np.random.default_rng(seed)``.
+  ``--train-rows``) and heldout rows are each permuted by ``np.random.default_rng(seed)``; the heldout order does not
+  depend on ``--train-rows``.
 * categories: Nemotron-Post-Training-Dataset-v2 uuid sets (chat, stem, math, code, first match in that order),
   then CodeAlpaca-20k ids; ids of ``--extra-gen`` rows by prefix (``EXTRA_PREFIXES``); then the row's own
   ``category`` field (chat, stem, math or code). A row joining no category
@@ -850,6 +851,9 @@ def build(cfg: BuildConfig, tok) -> dict[str, Any]:
         train_idx, selection = pool_idx, "all kept rows outside heldout"
     train_idx = train_idx[rng.permutation(len(train_idx))]
     train_idx = train_idx[np.isin(train_idx, free)]         # after the shuffle: the order of the others stays as it was
+    # The held-out order is the one of a build with every train row, so that --train-rows never changes the evaluation.
+    rng = np.random.default_rng(cfg.seed)
+    rng.permutation(len(pool_idx))
     held_idx = held_idx[rng.permutation(len(held_idx))]
     assert not (set(sids[train_idx].tolist()) & set(sids[held_idx].tolist())), "source_id in both splits"
 

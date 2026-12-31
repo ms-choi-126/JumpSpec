@@ -489,3 +489,14 @@ def test_a_heldout_split_that_stays_empty_is_refused(tmp_path):
     _ledger(tmp_path / "gen-0.jsonl", len(rows))
     with pytest.raises(SystemExit, match="no whole conversation fits"):
         _build(tmp_path, "one", heldout_rows=1)
+
+
+def test_the_train_budget_leaves_the_evaluation_as_it_is(tmp_path):
+    rows = [_row(f"extra-math-e{i}", f"question {i}", "an answer " * 30) for i in range(60)]
+    _write(tmp_path / "gen-0.jsonl", rows)
+    _ledger(tmp_path / "gen-0.jsonl", len(rows))
+    order = []
+    for n in (0, 39, 10):                                    # 40 rows are left to train on
+        _build(tmp_path, f"n{n}", heldout_rows=20, train_rows=n)
+        order.append([r[0] for r in _load_split(tmp_path / f"n{n}" / "heldout")])
+    assert len(order[0]) == 20 and order[0] == order[1] == order[2]
