@@ -1,8 +1,8 @@
 # JumpSpec: Pushing the Frontier of Speculative Decoding by Reusing the Target Model’s Upper Layers
 
 <p align="center">
-  Minsik Choi<sup>1,2*</sup>, Minjae Lee<sup>1*</sup>, Kyle Min<sup>3</sup>, Donghoon Kim<sup>1</sup>, Younghyun Kim<sup>1</sup>,<br>
-  Wooseok Seo<sup>1,4</sup>, Seunghyuk Oh<sup>1</sup>, Minseo Kim<sup>5</sup>, Hyung Il Koo<sup>1</sup>, Wonjun Kang<sup>1†</sup>
+  <a href="https://minsik-choi.com/">Minsik Choi</a><sup>1,2*</sup>, <a href="https://mjbooo.github.io/">Minjae Lee</a><sup>1*</sup>, <a href="https://sites.google.com/view/kylemin">Kyle Min</a><sup>3</sup>, <a href="https://scholar.google.co.kr/citations?user=FKPOG1EAAAAJ">Donghoon Kim</a><sup>1</sup>, <a href="https://scholar.google.com/citations?user=Bk6pxR0AAAAJ&amp;hl=en">Younghyun Kim</a><sup>1</sup>,<br>
+  <a href="https://just1nseo.github.io/">Wooseok Seo</a><sup>1,4</sup>, <a href="https://seunghyukoh.com/">Seunghyuk Oh</a><sup>1</sup>, <a href="https://minseokim.org/">Minseo Kim</a><sup>5</sup>, <a href="https://sites.google.com/view/younggeunkim">Young Geun Kim</a><sup>2</sup>, <a href="https://scholar.google.com/citations?user=Oyy8aDMAAAAJ&amp;hl=en">Hyung Il Koo</a><sup>1</sup>, <a href="https://wonjunn.github.io/">Wonjun Kang</a><sup>1†</sup>
 </p>
 <p align="center">
   <sup>1</sup>FuriosaAI, <sup>2</sup>Korea University, <sup>3</sup>Oracle, <sup>4</sup>Yonsei University, <sup>5</sup>University of California, Berkeley<br>
