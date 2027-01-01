@@ -12,11 +12,12 @@
 <p align="center">
   <a href="https://ms-choi-126.github.io/JumpSpec/"><img alt="Project" src="https://img.shields.io/static/v1?label=Project&message=Page&color=blue&logo=github-pages"></a>
   <a href="https://ms-choi-126.github.io/JumpSpec/#demo"><img alt="Demo" src="https://img.shields.io/static/v1?label=Demo&message=Replay&color=e21500"></a>
+  <a href="https://huggingface.co/furiosa-ai/Qwen3.8-27B-JumpSpec"><img alt="Drafters" src="https://img.shields.io/static/v1?label=Drafters&message=Hugging%20Face&color=ffd21e&logo=huggingface"></a>
 </p>
 
-> **Preview, all rights reserved.** This repository is public for review before the release, and numbers are not
-> final. No license is granted yet: please do not copy, use or redistribute the code, text, figures or results without
-> written permission. See [LICENSE](LICENSE).
+> **Preview, all rights reserved.** This repository is public for review before the release. No license is granted
+> yet: please do not copy, use or redistribute the code, text, figures or results without written permission. See
+> [LICENSE](LICENSE).
 
 ## Overview
 
@@ -86,8 +87,8 @@ Trained drafters use the same corpus for about one epoch, and DPara for one more
 
 | Target | Draft layers | Training | Weights |
 |---|---|---|---|
-| Qwen3.8-27B | last 32 of 64 | 3 epochs | With the release |
-| Qwen3-4B | last 18 of 36 | 3 epochs | With the release |
+| Qwen3.8-27B | last 32 of 64 | 3 epochs | [furiosa-ai/Qwen3.8-27B-JumpSpec](https://huggingface.co/furiosa-ai/Qwen3.8-27B-JumpSpec) |
+| Qwen3-4B | last 18 of 36 | 3 epochs | [furiosa-ai/Qwen3-4B-JumpSpec](https://huggingface.co/furiosa-ai/Qwen3-4B-JumpSpec) |
 
 ## Setup
 
@@ -104,7 +105,7 @@ cd JumpSpec
 Install SGLang with JumpSpec, and compare the answers and the speed with and without the drafter:
 
 ```bash
-bash integrations/sglang/check.sh --adapter ADAPTER_DIR --model Qwen/Qwen3.8-27B
+bash integrations/sglang/check.sh --adapter furiosa-ai/Qwen3.8-27B-JumpSpec --model Qwen/Qwen3.8-27B
 ```
 
 Then start a server from the same installation:
@@ -114,13 +115,13 @@ source sglang-jumpspec-install/.venv/bin/activate
 python -m sglang.launch_server \
   --model-path Qwen/Qwen3.8-27B \
   --speculative-algorithm JUMPSPEC \
-  --jumpspec-adapter-path ADAPTER_DIR
+  --jumpspec-adapter-path furiosa-ai/Qwen3.8-27B-JumpSpec
 ```
 
 The [serving guide](integrations/README.md) covers vLLM, GPU memory and the verdicts of the check.
 
 > [!NOTE]
-> Both integrations draft in bfloat16 for now and are slower than the results above, which use quantized draft weights.
+> Both integrations draft in bfloat16 and are slower than the results above, which use quantized draft weights.
 
 ## Training
 
@@ -145,8 +146,6 @@ integrations/vllm/       vLLM patch
 docs/                    project page
 tests/                   tests, on a CPU with a small random model
 ```
-
-Still to come: the evaluation code and the training code for Qwen3-4B.
 
 ## Tests
 

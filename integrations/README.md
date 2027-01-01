@@ -4,6 +4,9 @@ JumpSpec runs in SGLang and vLLM for Qwen3.8-27B and the Qwen3 models. Both need
 unquantized bfloat16 target. The adapter sets the first draft layer and the block size. The adapters are trained and
 measured with thinking turned off. Run the commands below from the root of this repository.
 
+The commands use the drafter for Qwen3.8-27B. For Qwen3-4B, give `Qwen/Qwen3-4B` and `furiosa-ai/Qwen3-4B-JumpSpec`
+instead. For an adapter that you trained, give the absolute path of its folder.
+
 ## SGLang
 
 One command installs SGLang at commit `6d268728` with our patch, serves the target with and without the adapter, and
@@ -13,7 +16,7 @@ tokens as its best one or close to it. It needs git, [uv](https://docs.astral.sh
 toolkit. If your default toolkit is older, set `CUDA_HOME` to CUDA 13 for the check and for the server.
 
 ```bash
-bash integrations/sglang/check.sh --adapter ADAPTER_DIR --model Qwen/Qwen3.8-27B
+bash integrations/sglang/check.sh --adapter furiosa-ai/Qwen3.8-27B-JumpSpec --model Qwen/Qwen3.8-27B
 ```
 
 To start a server from the same installation:
@@ -23,7 +26,7 @@ source sglang-jumpspec-install/.venv/bin/activate
 python -m sglang.launch_server \
   --model-path Qwen/Qwen3.8-27B \
   --speculative-algorithm JUMPSPEC \
-  --jumpspec-adapter-path ADAPTER_DIR
+  --jumpspec-adapter-path furiosa-ai/Qwen3.8-27B-JumpSpec
 ```
 
 On one 80 GB GPU, add `--mem-fraction-static 0.9 --max-mamba-cache-size 80` to serve Qwen3.8-27B with 16 concurrent
@@ -45,7 +48,7 @@ VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT=$C SETUPTOOLS_SCM_PRETEND_V
 
 vllm serve Qwen/Qwen3.8-27B \
   --language-model-only --no-enable-prefix-caching --max-num-seqs 128 \
-  --speculative-config '{"method": "jumpspec", "model": "ADAPTER_DIR"}'
+  --speculative-config '{"method": "jumpspec", "model": "furiosa-ai/Qwen3.8-27B-JumpSpec"}'
 ```
 
 Qwen3 targets do not need the flags on the second line.
