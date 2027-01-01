@@ -80,7 +80,7 @@ index cbedb966c2..70abb8affb 100644
 +
 +JumpSpec drafts with the target model's own final layers. Verification already computes the hidden state that enters those layers for every token. JumpSpec starts a block of draft tokens from the state of the last accepted token, runs only the final layers with a trained LoRA adapter, and proposes the whole block in one pass. A small head then rescores the top candidates so that neighboring draft tokens fit together. Verification uses the unmodified target model.
 +
-+The adapter fixes the first draft layer and the block size, so the only required option is its path, a local folder or a Hugging Face repo ID. `--speculative-draft-model-revision` selects a revision of the repo.
++Select the algorithm with `--speculative-algorithm JUMPSPEC` and the adapter with `--jumpspec-adapter-path`, a local folder or a Hugging Face repo ID. The adapter fixes the first draft layer and the block size. `--speculative-draft-model-revision` selects a revision of the repo.
 +
 +```bash Command
 +sglang serve \
@@ -100,7 +100,7 @@ index cbedb966c2..70abb8affb 100644
 +- Use an adapter trained for the exact target checkpoint. At launch, the server refuses an adapter whose layer count, hidden size, or stored token codes do not match the target. The codes identify the LM head only, and they are not compared again after a weight update.
 +- Supported architectures are `Qwen3ForCausalLM` and `Qwen3_5ForConditionalGeneration`, unquantized in bfloat16.
 +- JumpSpec requires CUDA and tensor and pipeline parallel sizes of 1. DP attention, PD disaggregation, LoRA serving, CPU offloading, two-batch overlap, `--enable-torch-compile`, ReplaySSM, returned hidden states, `--model-impl transformers`, and the `torch_native` attention backend are not supported. The server refuses to start with any of them.
-+- Drafts are greedy and acceptance is exact, so accept thresholds below 1.0, `--speculative-adaptive`, and `--speculative-use-rejection-sampling` are refused.
++- Drafts are greedy and acceptance is exact, so accept thresholds below 1.0 and `--speculative-use-rejection-sampling` are refused. `--speculative-adaptive` is ignored with a warning, and the number of draft steps stays fixed.
 +- Prefill runs without a CUDA graph, and mixed chunked prefill is disabled.
 +- Requests with `min_p` or `bidir_prefix_len` are refused.
 +

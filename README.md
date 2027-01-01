@@ -40,15 +40,21 @@ left by verification.
 
 ## Results
 
-Mean speedup over autoregressive decoding in the same engine. Greedy decoding, batch size 1, 11 benchmarks.
+Mean speedup over autoregressive decoding in the same engine, with greedy decoding at batch size 1 on 11 benchmarks.
 
-| JumpSpec | H100 | H200 | B200 |
-|---|---:|---:|---:|
-| Qwen3-8B | 4.67× | 4.50× | 4.97× |
-| Qwen3-4B | 4.12× | 4.09× | 4.48× |
-| Llama-3.2-3B | 4.05× | 3.86× | 4.22× |
+**Qwen3.8-27B**, GB300. The baselines are the publicly released drafters.
 
-Against eight of our 12 baselines on Qwen3-8B and one H200. All trained drafters use the same corpus for about one epoch.
+| Method | Math | Code | Chat | Knowledge | Mean | Tokens per round |
+|---|---:|---:|---:|---:|---:|---:|
+| **JumpSpec** | **5.68×** | 4.45× | **3.17×** | **4.06×** | **4.36×** | **7.58** |
+| DSpine | 4.66× | **4.52×** | 2.69× | 3.29× | 3.83× | 5.95 |
+| EAGLE-4 | 4.38× | 4.11× | 2.84× | 3.34× | 3.70× | 6.00 |
+| DSpark | 4.17× | 3.97× | 2.88× | 3.22× | 3.59× | 4.78 |
+| DFlash 2 | 4.05× | 3.71× | 2.63× | 3.17× | 3.41× | 5.17 |
+| SoloSpec | 3.69× | 2.90× | 2.16× | 2.77× | 2.89× | – |
+| MTP | 2.52× | 2.42× | 2.10× | 2.27× | 2.33× | 3.33 |
+
+**Qwen3-8B**, H200. Trained drafters use the same corpus for about one epoch, and DPara for one more.
 
 | Method | Math | Code | Chat | Knowledge | Mean | Tokens per round |
 |---|---:|---:|---:|---:|---:|---:|
@@ -60,9 +66,21 @@ Against eight of our 12 baselines on Qwen3-8B and one H200. All trained drafters
 | DSpark | 4.06× | 3.67× | 2.45× | 3.39× | 3.39× | 4.55 |
 | FlexDraft | 3.98× | 3.30× | 2.18× | 3.07× | 3.14× | 4.33 |
 | SoloSpec | 3.34× | 3.00× | 2.22× | 2.85× | 2.85× | 6.71 |
+| DPara | 3.30× | 2.98× | 1.99× | 2.70× | 2.75× | 3.55 |
 | EAGLE-3 | 3.25× | 2.80× | 1.94× | 2.63× | 2.66× | 5.27 |
+| Gated-LoRA MTP | 2.46× | 2.16× | 1.34× | 1.93× | 1.97× | 3.94 |
+| Lookahead | 1.63× | 1.44× | 1.30× | 1.58× | 1.48× | 2.32 |
+| Spec. Streaming | 1.25× | 1.06× | 0.91× | 1.06× | 1.07× | 2.00 |
 
-Qwen3.8-27B, sampling, larger batches and longer contexts are on the
+**Across models and GPUs**
+
+| JumpSpec | H100 | H200 | B200 |
+|---|---:|---:|---:|
+| Qwen3-8B | 4.67× | 4.50× | 4.97× |
+| Qwen3-4B | 4.12× | 4.09× | 4.48× |
+| Llama-3.2-3B | 4.05× | 3.86× | 4.22× |
+
+Sampling, larger batches and longer contexts are on the
 [project page](https://ms-choi-126.github.io/JumpSpec/#results).
 
 ## Drafters
@@ -104,9 +122,6 @@ python -m sglang.launch_server \
   --speculative-algorithm JUMPSPEC \
   --jumpspec-adapter-path ADAPTER_DIR
 ```
-
-To stop at a fixed text, use `stop`. With `stop_regex`, SGLang can send the first part of a match before it stops, with
-and without JumpSpec.
 
 On one 80 GB GPU, add `--mem-fraction-static 0.9 --max-mamba-cache-size 80` to serve Qwen3.8-27B with 16 concurrent
 requests. The default cache size allows only 2.
