@@ -1,10 +1,6 @@
 # JumpSpec: Pushing the Frontier of Speculative Decoding by Reusing the Target Model’s Upper Layers
 
 <p align="center">
-  <a href="https://ms-choi-126.github.io/JumpSpec/"><img src="docs/assets/readme-hero.png" alt="JumpSpec" width="100%"></a>
-</p>
-
-<p align="center">
   Minsik Choi<sup>1,2*</sup>, Minjae Lee<sup>1*</sup>, Kyle Min<sup>3</sup>, Donghoon Kim<sup>1</sup>, Younghyun Kim<sup>1</sup>,<br>
   Wooseok Seo<sup>1,4</sup>, Seunghyuk Oh<sup>1</sup>, Minseo Kim<sup>5</sup>, Hyung Il Koo<sup>1</sup>, Wonjun Kang<sup>1†</sup>
 </p>
