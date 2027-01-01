@@ -27,7 +27,7 @@ index 48de7d77bf..121f64c90c 100644
        <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
      </tr>
 diff --git a/docs/docs/advanced_features/speculative_decoding.mdx b/docs/docs/advanced_features/speculative_decoding.mdx
-index cbedb966c2..70abb8affb 100644
+index cbedb966c2..d93c965651 100644
 --- a/docs/docs/advanced_features/speculative_decoding.mdx
 +++ b/docs/docs/advanced_features/speculative_decoding.mdx
 @@ -1,9 +1,9 @@
@@ -236,6 +236,21 @@ index 3b6fe9d3df..74f72f254b 100644
  
  
  # Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
+diff --git a/python/sglang/srt/arg_groups/speculative_hook.py b/python/sglang/srt/arg_groups/speculative_hook.py
+index 65d5265c5a..2c4ebe27f0 100644
+--- a/python/sglang/srt/arg_groups/speculative_hook.py
++++ b/python/sglang/srt/arg_groups/speculative_hook.py
+@@ -415,6 +415,10 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
+     # Check the canonical name after alias and draft resolution. Registered
+     # algorithms provide their own validation.
+     algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
++    if cfg.jumpspec_adapter_path is not None and not algo.is_jumpspec():
++        raise ValueError(
++            "--jumpspec-adapter-path requires --speculative-algorithm JUMPSPEC."
++        )
+     if (
+         isinstance(algo, SpeculativeAlgorithm)
+         and not algo.is_none()
 diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
 index ed08dcd7e8..3c6e037925 100644
 --- a/python/sglang/srt/managers/req.py
@@ -2015,10 +2030,10 @@ index 0e98bb3bbf..f25f3f5d88 100644
  
 diff --git a/test/registered/spec/jumpspec/test_jumpspec.py b/test/registered/spec/jumpspec/test_jumpspec.py
 new file mode 100644
-index 0000000000..86a870cf7d
+index 0000000000..de9a154af7
 --- /dev/null
 +++ b/test/registered/spec/jumpspec/test_jumpspec.py
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,168 @@
 +"""End-to-end JumpSpec decoding with draft and verify CUDA graphs.
 +
 +Greedy output must match autoregressive decoding, and a sampled batch must keep its
@@ -2165,10 +2180,13 @@ index 0000000000..86a870cf7d
 +    def _check_target(self, target: _Target, *variants: tuple) -> None:
 +        process = self._launch(target.model)
 +        try:
-+            expected = [r["output_ids"] for r in self._generate_greedy()]
++            greedy = self._generate_greedy()
 +        finally:
 +            terminate_and_kill_process_tree(process, wait_timeout=60)
 +
++        for result in greedy:
++            self.assertNotIn("spec_verify_ct", result["meta_info"])
++        expected = [r["output_ids"] for r in greedy]
 +        for extra_args in variants:
 +            with self.subTest(extra_args=extra_args):
 +                self._check_jumpspec(
@@ -2295,3 +2313,23 @@ index c1e319c90e..3478b17a79 100644
      assert ra.find_str_stop_accepted_len([3, 4, 5]) == 1
      ra.output_ids.extend([3, 4, 5])
      assert ra._check_str_based_finish(3) is True and ra.finished_len == 3
+diff --git a/test/registered/unit/spec/test_spec_registry.py b/test/registered/unit/spec/test_spec_registry.py
+index b8f8852394..255d613fe5 100644
+--- a/test/registered/unit/spec/test_spec_registry.py
++++ b/test/registered/unit/spec/test_spec_registry.py
+@@ -114,6 +114,7 @@ class TestServerArgsHook(_RegistryIsolated):
+             disaggregation_decode_enable_radix_cache=False,
+             speculative_draft_model_path=None,
+             speculative_draft_model_revision=None,
++            jumpspec_adapter_path=None,
+             speculative_moe_runner_backend=None,
+             moe_runner_backend="auto",
+             _moe_runner_backend_explicitly_set=False,
+@@ -148,6 +149,7 @@ class TestDecodeRadixCacheOptIn(_RegistryIsolated):
+             disaggregation_decode_enable_radix_cache=True,
+             speculative_draft_model_path=None,
+             speculative_draft_model_revision=None,
++            jumpspec_adapter_path=None,
+             speculative_moe_runner_backend=None,
+             moe_runner_backend="auto",
+             _moe_runner_backend_explicitly_set=False,
