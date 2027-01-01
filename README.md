@@ -25,14 +25,14 @@
 ## Overview
 
 <p align="center">
-  <img src="docs/assets/method.png" alt="One round. Verification runs all layers and adds a bonus token. Drafting starts at the middle layer and fills a block of masks with the last half of the layers." width="85%">
+  <img src="docs/assets/method.png" alt="One JumpSpec round. Verification runs all layers and yields the bonus token. Drafting starts from the midpoint state, jumps over the lower half and reuses the upper half with a low-rank adapter." width="100%">
 </p>
 
 JumpSpec drafts with the target model itself. Each round has two passes:
 
 1. **Verify.** All layers check the drafted tokens, keep the ones the target agrees with, and add a bonus token.
-2. **Draft.** The next block starts at the middle layer from the last accepted token's state and the bonus token. The
-   last half of the layers, with a low-rank adapter, fills the whole block in one pass.
+2. **Draft.** The next block starts at the midpoint from the last accepted token's state and the bonus token. The upper
+   half, with a low-rank adapter, drafts the whole block in one pass, and a small refinement head picks the tokens.
 
 The draft pass reads the prefix from the key–value cache that verification already filled. The unmodified target
 verifies every token, so the output distribution stays the same. On Qwen3.8-27B, JumpSpec is 4.36× as fast as
