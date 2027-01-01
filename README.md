@@ -31,7 +31,7 @@ JumpSpec drafts with the target model itself. Each round has two passes:
 2. **Draft.** The next block starts at the midpoint from the last accepted token's state and the bonus token. The upper
    half, with a low-rank adapter, drafts the whole block in one pass, and a small refinement head picks the tokens.
 
-The draft pass reads the prefix from the key–value cache that verification already filled. The unmodified target
+The draft pass reads the prefix from the KV cache that verification already filled. The unmodified target
 verifies every token, so the output distribution stays the same. On Qwen3.8-27B, JumpSpec is 4.36× as fast as
 autoregressive decoding, 14% faster than DSpine, the fastest baseline.
 
