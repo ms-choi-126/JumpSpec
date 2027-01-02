@@ -33,23 +33,24 @@ JumpSpec drafts with the target model itself. Each round has two passes:
 
 The draft pass reads the prefix from the KV cache that verification already filled. The unmodified target
 verifies every token, so the output distribution stays the same. On Qwen3.8-27B, JumpSpec is 4.36× as fast as
-autoregressive decoding, 14% faster than DSpine, the fastest baseline.
+autoregressive decoding, 6% faster than SoloSpec, the fastest baseline.
 
 ## Results
 
 Mean speedup over autoregressive decoding on 11 benchmarks, with greedy decoding at batch size 1. Sampling, larger
 batches and longer contexts are on the [project page](https://ms-choi-126.github.io/JumpSpec/#results).
 
-**Qwen3.8-27B** on a GB300, against the publicly released drafters:
+**Qwen3.8-27B** on a GB300, against the publicly released drafters. Every method verifies in BF16:
 
 | Method | Math | Code | Chat | Knowledge | Mean | Tokens per round |
 |---|---:|---:|---:|---:|---:|---:|
-| **JumpSpec** | **5.68×** | 4.45× | **3.17×** | **4.06×** | **4.36×** | **7.58** |
+| **JumpSpec** | **5.68×** | 4.45× | **3.17×** | **4.06×** | **4.36×** | 7.58 |
+| SoloSpec | 5.24× | 4.26× | 3.02× | 3.80× | 4.10× | **9.62** |
 | DSpine | 4.66× | **4.52×** | 2.69× | 3.29× | 3.83× | 5.95 |
+| Uno-Half | 4.40× | 4.22× | 2.79× | 3.29× | 3.71× | 6.24 |
 | EAGLE-4 | 4.38× | 4.11× | 2.84× | 3.34× | 3.70× | 6.00 |
 | DSpark | 4.17× | 3.97× | 2.88× | 3.22× | 3.59× | 4.78 |
 | DFlash 2 | 4.05× | 3.71× | 2.63× | 3.17× | 3.41× | 5.17 |
-| SoloSpec | 3.69× | 2.90× | 2.16× | 2.77× | 2.89× | – |
 | MTP | 2.52× | 2.42× | 2.10× | 2.27× | 2.33× | 3.33 |
 
 **JumpSpec across models and GPUs:**
